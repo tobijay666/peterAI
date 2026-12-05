@@ -156,3 +156,50 @@
 {"type": "llm_call", "v": 1, "user_id": "local", "turn_id": "0aca7b58-a706-4fc2-a401-7d836f634b1d", "ts": 1793715406.8695033, "agent": "filesystem", "step": 3}
 {"type": "turn_end", "v": 1, "user_id": "local", "turn_id": "0aca7b58-a706-4fc2-a401-7d836f634b1d", "ts": 1793715409.355793, "agent": "filesystem"}
 {"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1793715409.6384354, "namespace": "filesystem", "memory_id": "cf6a91e4-7eb4-4877-86d3-937c9c8ab03a", "kind": "task"}
+{"type": "turn_start", "v": 1, "user_id": "local", "turn_id": "t5", "ts": 1796451157.5766199}
+{"type": "turn_start", "v": 1, "user_id": "local", "turn_id": "t5", "ts": 1796451213.5087385}
+{"type": "turn_start", "v": 1, "user_id": "local", "turn_id": "839cc001-3ed0-4b20-8c49-0db0034cd1df", "ts": 1796451272.1615193, "agent": "peter"}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451272.2818444, "namespace": "peter", "memory_id": "5a59eb10-dedb-41f7-a5a5-e7c9db7645cb", "kind": "finding"}
+{"type": "llm_call", "v": 1, "user_id": "local", "turn_id": "839cc001-3ed0-4b20-8c49-0db0034cd1df", "ts": 1796451272.7988203, "agent": "peter", "step": 1}
+{"type": "turn_end", "v": 1, "user_id": "local", "turn_id": "839cc001-3ed0-4b20-8c49-0db0034cd1df", "ts": 1796451272.800651, "agent": "peter"}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451272.9805872, "namespace": "peter", "memory_id": "c03aaf74-0f7c-4984-96b2-b2accf6832d8", "kind": "finding"}
+{"type": "turn_start", "v": 1, "user_id": "local", "turn_id": "t5", "ts": 1796451792.9419737}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451828.4829931, "namespace": "peter", "memory_id": "e16a9c5b-e79e-49b6-81ab-07e9cf8eaa27", "kind": "finding"}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451828.538367, "namespace": "peter", "memory_id": "86f7bcb4-3e11-48d7-92ad-3a55a9159846", "kind": "finding"}
+{"type": "turn_start", "v": 1, "user_id": "local", "turn_id": "3201dad6-ef85-472e-be53-f3075b96072f", "ts": 1796451830.3498418, "agent": "peter"}
+{"type": "llm_call", "v": 1, "user_id": "local", "turn_id": "3201dad6-ef85-472e-be53-f3075b96072f", "ts": 1796451830.3522701, "agent": "peter", "step": 1}
+{"type": "turn_end", "v": 1, "user_id": "local", "turn_id": "3201dad6-ef85-472e-be53-f3075b96072f", "ts": 1796451830.354091, "agent": "peter"}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451834.1027923, "namespace": "peter", "memory_id": "02a5ede7-219e-4f5c-917d-8262fbd0a95d", "kind": "finding"}
+{"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451834.1664152, "namespace": "peter", "memory_ids": ["02a5ede7-219e-4f5c-917d-8262fbd0a95d"], "count": 1}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451834.4826949, "namespace": "researcher", "memory_id": "e020f979-87f8-443f-97fc-811038bc6499", "kind": "finding"}
+{"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451834.5864668, "namespace": "researcher", "memory_ids": ["e020f979-87f8-443f-97fc-811038bc6499"], "count": 1}
+{"type": "turn_start", "v": 1, "user_id": "local", "turn_id": "t5", "ts": 1796451878.9924524}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451910.9019675, "namespace": "peter", "memory_id": "4d2cb756-ded8-4ad7-bc86-3a5cf590f20e", "kind": "finding"}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451910.9547377, "namespace": "peter", "memory_id": "2805ba66-5ac9-46d0-90d1-9aa20585b002", "kind": "finding"}
+{"type": "turn_start", "v": 1, "user_id": "local", "turn_id": "6a37f507-e945-4c5a-af17-e94a0300bc75", "ts": 1796451912.825174, "agent": "peter"}
+{"type": "llm_call", "v": 1, "user_id": "local", "turn_id": "6a37f507-e945-4c5a-af17-e94a0300bc75", "ts": 1796451912.827943, "agent": "peter", "step": 1}
+{"type": "turn_end", "v": 1, "user_id": "local", "turn_id": "6a37f507-e945-4c5a-af17-e94a0300bc75", "ts": 1796451912.8296926, "agent": "peter"}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451916.333566, "namespace": "peter", "memory_id": "b2479f2c-05d6-4af4-aab2-07ffd61eb3a7", "kind": "finding"}
+{"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451916.3989372, "namespace": "peter", "memory_ids": ["b2479f2c-05d6-4af4-aab2-07ffd61eb3a7"], "count": 1}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451916.7251577, "namespace": "researcher", "memory_id": "b31c17af-b44d-42e5-9dd3-2cfb05736b40", "kind": "finding"}
+{"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451916.8303385, "namespace": "researcher", "memory_ids": ["b31c17af-b44d-42e5-9dd3-2cfb05736b40"], "count": 1}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451998.05302, "namespace": "librarian", "memory_id": "de94acb3-7694-4111-8e8b-a2f9b8bdc266", "kind": "episode"}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451998.1440005, "namespace": "librarian", "memory_id": "8506246e-12b1-432b-9df2-8827cc1bc94d", "kind": "episode"}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451998.2067583, "namespace": "librarian", "memory_id": "153cd7e4-c61d-4112-b51d-c31086bcb8cf", "kind": "episode"}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451998.4910629, "namespace": "peter", "memory_id": "0e1c8bdc-2f94-4639-8ebd-59fd7bdf2c29", "kind": "semantic"}
+{"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451998.8516166, "namespace": "peter", "memory_ids": ["0e1c8bdc-2f94-4639-8ebd-59fd7bdf2c29"], "count": 1}
+{"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451998.9973516, "namespace": "librarian", "memory_ids": ["8506246e-12b1-432b-9df2-8827cc1bc94d", "153cd7e4-c61d-4112-b51d-c31086bcb8cf", "de94acb3-7694-4111-8e8b-a2f9b8bdc266"], "count": 3}
+{"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451999.0970235, "namespace": "peter", "memory_ids": ["0e1c8bdc-2f94-4639-8ebd-59fd7bdf2c29"], "count": 1}
+{"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451999.2127607, "namespace": "librarian", "memory_ids": ["8506246e-12b1-432b-9df2-8827cc1bc94d", "153cd7e4-c61d-4112-b51d-c31086bcb8cf", "de94acb3-7694-4111-8e8b-a2f9b8bdc266"], "count": 3}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451999.680703, "namespace": "peter", "memory_id": "460bf658-df8c-475b-8500-7a1ffc4a4a3a", "kind": "finding"}
+{"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796451999.7421863, "namespace": "peter", "memory_ids": ["460bf658-df8c-475b-8500-7a1ffc4a4a3a"], "count": 1}
+{"type": "turn_start", "v": 1, "user_id": "local", "turn_id": "t5", "ts": 1796452038.1757283}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796452066.2066202, "namespace": "peter", "memory_id": "57e4de49-a774-448a-87ab-4699fe94c0ed", "kind": "finding"}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796452066.2587242, "namespace": "peter", "memory_id": "f9f122b6-2e5a-43e1-8b6c-e06c6e55d1b6", "kind": "finding"}
+{"type": "turn_start", "v": 1, "user_id": "local", "turn_id": "80f77045-198d-4fe9-a8a6-3e68ba92be30", "ts": 1796452067.8214343, "agent": "peter"}
+{"type": "llm_call", "v": 1, "user_id": "local", "turn_id": "80f77045-198d-4fe9-a8a6-3e68ba92be30", "ts": 1796452067.823741, "agent": "peter", "step": 1}
+{"type": "turn_end", "v": 1, "user_id": "local", "turn_id": "80f77045-198d-4fe9-a8a6-3e68ba92be30", "ts": 1796452067.8248603, "agent": "peter"}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796452070.5033758, "namespace": "peter", "memory_id": "160223c3-0771-4755-a431-9611f5375def", "kind": "finding"}
+{"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796452070.5529516, "namespace": "peter", "memory_ids": ["160223c3-0771-4755-a431-9611f5375def"], "count": 1}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796452070.8044221, "namespace": "researcher", "memory_id": "ae7f2306-e790-434d-9fe6-d0afe4ccce66", "kind": "finding"}
+{"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796452070.90305, "namespace": "researcher", "memory_ids": ["ae7f2306-e790-434d-9fe6-d0afe4ccce66"], "count": 1}

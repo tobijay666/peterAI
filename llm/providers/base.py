@@ -44,7 +44,15 @@ class BaseProvider(ABC):
       prevent indefinite hangs on stalled provider connections.
     """
 
-    def __init__(self, name: str, base_url: str, api_key_env: str, models: List[str], priority: int = 10):
+    def __init__(
+        self,
+        name: str,
+        base_url: str,
+        api_key_env: str,
+        models: List[str],
+        priority: int = 10,
+        timeout: Optional[float] = None,
+    ):
         self.name = name
         self.base_url = base_url
         self.api_key_env = api_key_env
@@ -57,7 +65,9 @@ class BaseProvider(ABC):
         # Updated immediately on failure so the NEXT step skips the dead model,
         # instead of waiting for the 10-minute background health probe cycle.
         self._failed_models: set = set()
-        self._completion_timeout: float = float(os.getenv("COMPLETION_TIMEOUT_SEC", "15"))
+        self._completion_timeout: float = (
+            float(timeout) if timeout is not None else float(os.getenv("COMPLETION_TIMEOUT_SEC", "15"))
+        )
         self._init_client()
 
     def _init_client(self) -> None:

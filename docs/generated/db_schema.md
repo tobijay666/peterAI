@@ -12,7 +12,7 @@ CREATE TABLE nodes (
                     last_used   REAL NOT NULL,
                     importance  REAL DEFAULT 0.5,
                     pinned      INTEGER DEFAULT 0
-                , access_count INTEGER DEFAULT 0, last_accessed REAL, usage_score REAL DEFAULT 0, collection TEXT, status TEXT DEFAULT 'active', confidence REAL DEFAULT 0.5, fading_since REAL, pos_x REAL, pos_y REAL, pos_z REAL);
+                , access_count INTEGER DEFAULT 0, last_accessed REAL, usage_score REAL DEFAULT 0, collection TEXT, status TEXT DEFAULT 'active', confidence REAL DEFAULT 0.5, fading_since REAL, pos_x REAL, pos_y REAL, pos_z REAL, gpos_x REAL, gpos_y REAL, gpos_z REAL);
 
 CREATE TABLE edges (
                     id          TEXT PRIMARY KEY,
@@ -93,4 +93,26 @@ CREATE TABLE curiosity_queue (
                 created_at     REAL NOT NULL,
                 updated_at     REAL NOT NULL
             , topic TEXT);
+
+CREATE TABLE node_vectors (
+                node_id    TEXT PRIMARY KEY,
+                vector     TEXT NOT NULL,
+                basis      TEXT NOT NULL DEFAULT 'centroid',
+                n          INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL,
+                FOREIGN KEY(node_id) REFERENCES nodes(id) ON DELETE CASCADE
+            );
+
+CREATE TABLE vector_links (
+                edge_id    TEXT NOT NULL,
+                src_node   TEXT NOT NULL,
+                dst_node   TEXT NOT NULL,
+                src_record TEXT NOT NULL,
+                dst_record TEXT NOT NULL,
+                similarity REAL NOT NULL,
+                PRIMARY KEY (edge_id, src_record, dst_record),
+                FOREIGN KEY(edge_id) REFERENCES edges(id) ON DELETE CASCADE
+            );
+
+CREATE TABLE graph_meta (key TEXT PRIMARY KEY, value TEXT, updated_at REAL);
 ```

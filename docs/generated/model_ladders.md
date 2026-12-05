@@ -26,6 +26,6 @@ Generated automatically from config/providers.yaml.
 
 ### HuggingFace
 - `meta-llama/Llama-3.3-70B-Instruct`
-- `mistralai/Mixtral-8x7B-Instruct-v0.1`
 - `Qwen/Qwen2.5-72B-Instruct`
+- `mistralai/Mixtral-8x7B-Instruct-v0.1`
 
