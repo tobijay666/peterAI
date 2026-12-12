@@ -30,7 +30,7 @@ class QAAgent(BaseAgent):
             agent_id="qa",
             name="QA",
             system_prompt=system_prompt,
-            policy=["openrouter", "nvidia", "groq", "huggingface"],
+            policy=["openrouter", "nvidia", "groq", "huggingface", "ollama"],
             tool_names=["read_file", "write_file", "run_pytest", "run_hypothesis", "list_directory"],
             max_steps=25,
             router=router,

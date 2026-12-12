@@ -22,6 +22,12 @@ recall:
   record_fallback_min: 0.45    # no node matched: a record this close in any collection anchors its node
   record_fallback_max_collections: 64
   tree_walk_min: 0.4           # no topic by name: walk Peter -> subject -> topic while matches stay this close
+  max_hops: 2                  # spreading activation: hops from the matched topics along stored edges
+  hop_decay: 0.7               # activation kept per hop after the first (the first uses neighbour_weight)
+  min_activation: 0.15         # a topic activated less than this is not searched
+  max_spread: 8                # at most this many neighbouring topics searched per recall
+  reinforce: true              # edges that carried useful activation get stronger (uses, last_used)
+  reinforce_half_life_days: 30 # ...and that boost halves every this many days without use
 
 vectors:                       # edges grounded in the vectors (memory/vector_graph.py)
   similar_add_min: 0.6         # similar_to: k nearest topics by centroid (label while empty) at least this close
@@ -42,7 +48,9 @@ research:
   enabled: true
   max_queries: 3
   max_pages: 4
-  max_seconds: 25
+  max_seconds: 45              # whole research step (search + fetch); was 25, too tight for slow sites
+  fetch_timeout: 8             # hard cap per page download, also bounded by the time left
+  search_share: 0.4            # searching may use at most this share of max_seconds, leaving time to read pages
   max_claims_per_page: 12
   min_result_relevance: 0.5    # share of the topic's words a search result must mention
   min_page_relevance: 0.5      # ...and the fetched page text
@@ -58,13 +66,16 @@ curiosity:
     novelty: 0.3
     gap: 0.2
     recency: 0.1
-  max_pending: 200
+  max_pending: 60               # open questions kept (lowest priority dropped beyond this)
+  expire_days: 30              # an open question nobody got to in this long is dropped
 
 fill:                          # every topic / hub / subject node is a vector store filled with knowledge
   thin_records: 3              # a collection with fewer records than this is "thin" (0 = empty)
   member_records: 3            # a hub copies this many of each member's most central records (with provenance)
   max_hub_records: 40          # ...up to this many aggregated records per hub
   max_per_cycle: 3             # sleep: hubs/subjects researched (overview query) per cycle; the rest are queued
+  retry_days: 7                # a thin topic is researched again at most once per this many days
+  max_attempts: 3              # ...and given up on after this many researches that found nothing
   research_in_chat: false      # true: research a new hub's overview right away in chat (background when async);
                                # false: hubs are aggregated from members now and researched by the next sleep
 

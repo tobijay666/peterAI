@@ -1,0 +1,12 @@
+# Voice (phase V) — optional, only needed when VOICE_MODE=shadow|on.
+#     pip install -r requirements-voice.txt
+#     python scripts/setup_voice.py        # downloads the voice models (pip cannot)
+#
+# Chosen so they never change a version that requirements.txt / requirements-web.txt
+# (the visualization branch) already install: both accept NumPy 1.x and 2.x, and
+# their shared dependencies (onnxruntime, tokenizers, huggingface-hub) use the
+# same ranges ChromaDB and sentence-transformers already satisfy.
+# Kokoro (kokoro-onnx) is deliberately NOT listed: every release requires NumPy >= 2,
+# which breaks ChromaDB 0.4.x ("np.float_ was removed in the NumPy 2.0 release").
+faster-whisper>=1.1.0,<2      # speech-to-text (Whisper via CTranslate2, CPU int8)
+piper-tts>=1.3.0,<2           # neural text-to-speech (ONNX, ~0.5 s per sentence on CPU)

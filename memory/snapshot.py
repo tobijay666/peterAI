@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Optional
 from core.clock import Clock, SystemClock
 from core.logger import logger
+from core.paths import data_path
 
-SNAPSHOT_DIR = Path("data/snapshots")
+SNAPSHOT_DIR = data_path("snapshots")
 MAX_SNAPSHOTS = 3
 
 
@@ -19,12 +20,16 @@ class SnapshotManager:
 
     def __init__(
         self,
-        chroma_dir: str = "data/chroma",
-        graph_db: str = "data/peter_graph.db",
+        chroma_dir: str = str(data_path("chroma")),
+        graph_db: str = str(data_path("peter_graph.db")),
         snapshot_dir: Optional[Path] = None,
         clock: Optional[Clock] = None,
         max_snapshots: int = MAX_SNAPSHOTS,
+        vector: object = None,
     ) -> None:
+        # The live VectorMemory on chroma_dir, if any: its Chroma activity is paused while the
+        # folder is copied, so the snapshot is consistent (Chroma writes in the background).
+        self.vector = vector
         self.chroma_dir = Path(chroma_dir)
         self.graph_db = Path(graph_db)
         self.snapshot_dir = snapshot_dir or SNAPSHOT_DIR
@@ -41,7 +46,12 @@ class SnapshotManager:
             snap_path.mkdir(parents=True, exist_ok=True)
 
             if self.chroma_dir.exists():
-                shutil.copytree(str(self.chroma_dir), str(snap_path / "chroma"), dirs_exist_ok=True)
+                pause = getattr(self.vector, "paused", None)
+                if pause is not None:
+                    with pause():
+                        shutil.copytree(str(self.chroma_dir), str(snap_path / "chroma"), dirs_exist_ok=True)
+                else:
+                    shutil.copytree(str(self.chroma_dir), str(snap_path / "chroma"), dirs_exist_ok=True)
             if self.graph_db.exists():
                 # sqlite backup API: a consistent copy even with WAL pages not yet checkpointed
                 import sqlite3
@@ -97,12 +107,17 @@ def snapshot_manager_for(vector: object, graph: object, clock: Optional[Clock] =
         snapshot_dir=graph_db.parent / "snapshots",
         clock=clock,
         max_snapshots=max_snapshots,
+        vector=vector,
     )
 
 
 def restore_snapshot(snap_path: Path, chroma_dir: Path, graph_db: Path) -> None:
-    """Copy a snapshot back over the live stores. Peter must be stopped first."""
+    """Copy a snapshot back over the live stores. Peter must be stopped first: replacing a
+    Chroma folder that a running client still has open breaks every store in it."""
     snap_path, chroma_dir, graph_db = Path(snap_path), Path(chroma_dir), Path(graph_db)
+    from memory.vector_store import _ChromaHandle
+    if _ChromaHandle.is_open(str(chroma_dir)):
+        raise RuntimeError(f"{chroma_dir} is in use by a running memory store; close it (or stop Peter) before restoring")
     if (snap_path / "chroma").exists():
         if chroma_dir.exists():
             shutil.rmtree(str(chroma_dir))

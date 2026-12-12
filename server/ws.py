@@ -3,19 +3,16 @@ WebSocket endpoint — streams live mind events to the browser.
 
 /ws/mind?token=<jwt>
 
-Each authenticated user gets their own queue.  Events are JSON-serialised
-dicts pushed by core.events.emit() (added in Phase 2).
-
-Phase 1 stub: the socket connects and stays open but no events flow yet
-because the emit() hooks haven't been wired into the agent loop.
-The client is designed to handle this gracefully.
+Every open socket gets its own queue (fan-out per user). Events are
+JSON-serialised dicts pushed by core.events.emit().
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from typing import Dict, Optional
+import threading
+from typing import Dict, Optional, Set
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 
@@ -25,8 +22,13 @@ from server.auth import get_ws_user
 
 router = APIRouter(tags=["websocket"])
 
-# Per-user asyncio queues populated by the event bridge (Phase 2)
-_queues: Dict[str, asyncio.Queue] = {}
+# Fan-out: every open /ws/mind socket of a user has its own queue, and an event
+# goes to all of them (two tabs both stream, both get toasts and the digest).
+# A user with no open socket gets nothing buffered: the browser fetches a
+# snapshot (and the pending digest) when it connects.
+_subscribers: Dict[str, Set[asyncio.Queue]] = {}
+_sub_lock = threading.Lock()
+QUEUE_SIZE = 512
 
 # The server's event loop, captured when the first socket connects.
 # emit() is called from agent / worker threads, and asyncio.Queue is not
@@ -40,26 +42,45 @@ def set_event_loop(loop: asyncio.AbstractEventLoop) -> None:
     _loop = loop
 
 
-def get_user_queue(user_id: str) -> asyncio.Queue:
-    """Returns (creating if necessary) the asyncio queue for a user."""
-    if user_id not in _queues:
-        _queues[user_id] = asyncio.Queue(maxsize=512)
-    return _queues[user_id]
+def subscribe(user_id: str) -> asyncio.Queue:
+    """A new queue that receives every event pushed for ``user_id`` from now on."""
+    q: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_SIZE)
+    with _sub_lock:
+        _subscribers.setdefault(user_id, set()).add(q)
+    return q
+
+
+def unsubscribe(user_id: str, q: asyncio.Queue) -> None:
+    with _sub_lock:
+        qs = _subscribers.get(user_id)
+        if qs is not None:
+            qs.discard(q)
+            if not qs:
+                _subscribers.pop(user_id, None)
+
+
+def subscriber_count(user_id: str) -> int:
+    with _sub_lock:
+        return len(_subscribers.get(user_id, ()))
 
 
 def push_event(user_id: str, event: dict) -> None:
     """
-    Called from synchronous code (the agent loop, Phase 2) to push an event
-    onto the user's queue.  Uses put_nowait and drops when the queue is full
-    so the agent loop is never blocked.
+    Called from synchronous code (the agent loop) to push an event to every open
+    socket of the user. Uses put_nowait and drops when a queue is full so the
+    agent loop is never blocked.
     """
-    q = get_user_queue(user_id)
+    with _sub_lock:
+        queues = list(_subscribers.get(user_id, ()))
+    if not queues:
+        return
 
     def _put() -> None:
-        try:
-            q.put_nowait(event)
-        except asyncio.QueueFull:
-            pass  # drop — the browser will re-fetch a snapshot on reconnect
+        for q in queues:
+            try:
+                q.put_nowait(event)
+            except asyncio.QueueFull:
+                pass  # drop — the browser will re-fetch a snapshot on reconnect
 
     loop = _loop
     if loop is None or loop.is_closed():
@@ -80,16 +101,44 @@ async def ws_mind(websocket: WebSocket, user: UserContext = Depends(get_ws_user)
     await websocket.accept()
     set_event_loop(asyncio.get_running_loop())
     logger.info(f"[ws] User '{user.user_id}' connected to mind stream.")
-    q = get_user_queue(user.user_id)
+    q = subscribe(user.user_id)
+    try:
+        await _serve(websocket, user, q)
+    finally:          # also on cancellation: never leave a dead queue subscribed
+        unsubscribe(user.user_id, q)
+
+
+async def _serve(websocket: WebSocket, user: UserContext, q: asyncio.Queue) -> None:
+    try:   # opening the app counts as returning: may earn a "while you were away" digest
+        from engine.proactivity import engine_for
+        await asyncio.get_running_loop().run_in_executor(None, lambda: engine_for(user).mark_active())
+    except Exception:
+        pass
+
+    async def _watch_close() -> None:
+        while True:
+            m = await websocket.receive()
+            if m.get("type") == "websocket.disconnect":
+                return
+
+    closed = asyncio.create_task(_watch_close())
     try:
         while True:
-            # Wait up to 20 s for an event, then send a keepalive ping
-            try:
-                event = await asyncio.wait_for(q.get(), timeout=20.0)
-                await websocket.send_text(json.dumps(event))
-            except asyncio.TimeoutError:
+            # Wait up to 20 s for an event, then send a keepalive ping; stop as soon as the socket closes
+            getter = asyncio.create_task(q.get())
+            done, _ = await asyncio.wait({getter, closed}, timeout=20.0, return_when=asyncio.FIRST_COMPLETED)
+            if closed in done:
+                getter.cancel()
+                logger.info(f"[ws] User '{user.user_id}' disconnected.")
+                break
+            if getter in done:
+                await websocket.send_text(json.dumps(getter.result()))
+            else:
+                getter.cancel()
                 await websocket.send_text(json.dumps({"type": "ping"}))
     except WebSocketDisconnect:
         logger.info(f"[ws] User '{user.user_id}' disconnected.")
     except Exception as e:
         logger.error(f"[ws] Error for '{user.user_id}': {e}")
+    finally:
+        closed.cancel()

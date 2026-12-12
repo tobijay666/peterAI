@@ -47,11 +47,12 @@ def _exec_memory_recall() -> Tuple[bool, str]:
     import tempfile
     from memory.vector_store import VectorMemory
     from tests.fakes.word_embedder import WordHashEmbedder
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         vm = VectorMemory(str(Path(d) / "chroma"), user_id="eval", embedding_function=WordHashEmbedder())
         vm.store("peter", "Sir Anton's favorite coffee blend is Ceylon highland arabica.", importance=0.8)
         vm.store("peter", "The project deadline is November 15th.", importance=0.5)
         hits = vm.recall("peter", "favorite coffee blend", n_results=1)
+        vm.close()          # Windows: Chroma holds its files open until the client is released
     ok = bool(hits) and "coffee" in hits[0]["document"]
     return ok, ("stored fact recalled first" if ok else "stored fact not recalled")
 
@@ -72,7 +73,7 @@ def _exec_decay() -> Tuple[bool, str]:
     from memory.graph_store import GraphMemory
     from memory.vector_store import VectorMemory
     from tests.fakes.word_embedder import WordHashEmbedder
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         clock = FakeClock(start=1_000 * 86400.0)
         vm = VectorMemory(str(Path(d) / "chroma"), clock=clock, user_id="eval", embedding_function=WordHashEmbedder())
         gm = GraphMemory(str(Path(d) / "graph.db"), clock=clock, user_id="eval")
@@ -82,6 +83,7 @@ def _exec_decay() -> Tuple[bool, str]:
         EvictionScheduler(vm, gm, clock=clock).run_eviction()
         ids = {r["id"] for r in vm.get_all_records("peter")}
         gm.close()
+        vm.close()
     ok = keep in ids and drop not in ids
     return ok, ("after 31 days: low-value record evicted, pinned kept" if ok else f"unexpected survivors {ids}")
 

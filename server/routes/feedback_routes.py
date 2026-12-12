@@ -42,7 +42,7 @@ class FeedbackResponse(BaseModel):
 
 
 @router.post("/feedback", response_model=FeedbackResponse)
-async def feedback(
+def feedback(
     body: FeedbackRequest,
     user: UserContext = Depends(get_current_user),
 ) -> FeedbackResponse:
@@ -82,7 +82,7 @@ class ReportEntry(BaseModel):
 
 
 @router.get("/report/morning")
-async def morning_report(
+def morning_report(
     user: UserContext = Depends(get_current_user),
     last_n: int = 20,
 ) -> Dict[str, Any]:

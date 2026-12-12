@@ -30,7 +30,7 @@ class DevOpsAgent(BaseAgent):
             agent_id="devops",
             name="DevOps",
             system_prompt=system_prompt,
-            policy=["nvidia", "groq", "openrouter", "huggingface"],
+            policy=["nvidia", "groq", "openrouter", "huggingface", "ollama"],
             tool_names=["git_status", "git_commit", "git_branch", "git_log", "run_tests", "read_file", "write_file"],
             max_steps=20,
             router=router,

@@ -38,27 +38,28 @@ def test_event_schema_lists_cognitive_events():
 def test_web_user_queue_receives_store_event(stores, monkeypatch):
     """S0.2 done-when: a web user's WebSocket queue gets store + recall events."""
     import server.ws as ws
-    monkeypatch.setattr(ws, "_queues", {})
+    monkeypatch.setattr(ws, "_subscribers", {})
     monkeypatch.setattr(ws, "_loop", None)
     vector, _ = stores
+    q = ws.subscribe("u-test")
+    local_q = ws.subscribe("local")
     vector.store("peter", "mehndi is another name for henna")
     vector.recall("peter", "mehndi")
-    q = ws.get_user_queue("u-test")
     types = []
     while not q.empty():
         types.append(q.get_nowait()["type"])
     assert "store" in types and "recall" in types
-    assert "local" not in ws._queues or ws._queues["local"].empty()
+    assert local_q.empty()
 
 
 def test_push_event_from_worker_thread_is_marshalled_to_loop(monkeypatch):
     """S0.3: pushes from other threads go through call_soon_threadsafe."""
     import server.ws as ws
-    monkeypatch.setattr(ws, "_queues", {})
+    monkeypatch.setattr(ws, "_subscribers", {})
 
     async def scenario():
         ws.set_event_loop(asyncio.get_running_loop())
-        q = ws.get_user_queue("alice")
+        q = ws.subscribe("alice")
         t = threading.Thread(target=lambda: [ws.push_event("alice", {"type": "x", "i": i}) for i in range(20)])
         t.start()
         t.join()

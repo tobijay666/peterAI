@@ -109,7 +109,11 @@ def run(days: int = 90, seed: int = 7, verbose: bool = False) -> Dict[str, Any]:
                 snapshot_manager=snapshot_manager_for(vector, graph, clock=clock, max_snapshots=2),
             ).run_cycle()
             errors.extend(report.get("errors", []))
-            per_day.append(len(vector.list_knowledge_namespaces()))
+            # Topic and theme collections; main subjects are excluded - there is one per field
+            # (a fixed, small set: here the catch-all subject), so they say nothing about growth
+            from memory.hierarchy import is_subject
+            subject_colls = {n.get("collection") for n in graph.all_nodes(["abstraction"]) if is_subject(n)}
+            per_day.append(len([ns for ns in vector.list_knowledge_namespaces() if ns not in subject_colls]))
             if verbose and day % 10 == 0:
                 print(f"day {day}: collections={per_day[-1]} spawned={counters['spawned']} pruned={counters['pruned']}")
             clock.advance(days=1)
@@ -118,6 +122,16 @@ def run(days: int = 90, seed: int = 7, verbose: bool = False) -> Dict[str, Any]:
         p95 = lat[int(0.95 * (len(lat) - 1))] if lat else 0.0
         with sqlite3.connect(str(graph.db_path)) as conn:
             integrity = conn.execute("PRAGMA integrity_check;").fetchone()[0]
+        # Every vector collection must actually be readable (SQLite being fine says nothing
+        # about Chroma's HNSW readers - that is how unreadable stores went unnoticed before).
+        unreadable = []
+        for ns in vector.list_namespaces() + [vector.INDEX_NAMESPACE]:
+            try:
+                vector.get_all_records(ns)
+            except Exception as e:
+                unreadable.append(f"{ns}: {e}")
+        if unreadable:
+            integrity = "unreadable collections: " + "; ".join(unreadable[:5])
         recurring_alive = sum(1 for t in RECURRING[:6] if cog.knowledge.find_node(t))
         last = max(per_day[-30:]) if len(per_day) >= 30 else max(per_day)
         prev = max(per_day[-60:-30]) if len(per_day) >= 60 else last

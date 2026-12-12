@@ -36,6 +36,7 @@ class MemoryTools:
         self.graph = graph
         self.skill_store = skill_store if skill_store is not None else SkillStore(graph=graph)
         self._knowledge = knowledge
+        self.cognition: Any = None     # CognitiveMemory, attached by the bootstrap (memory_explore)
 
     # The user's KnowledgeStore (CognitiveMemory attaches its own; a plain one otherwise)
     @property
@@ -86,9 +87,32 @@ class MemoryTools:
                 self.vector.pin(namespace, doc_id, True)
             self.knowledge.refresh_stats(node)
             return ToolResult(success=True, output=f"Stored memory record [{doc_id}] under topic '{node['label']}'.")
+        if not self.vector.is_allowed_namespace(namespace):
+            return ToolResult(success=False, output="", error=(
+                f"'{namespace}' is not a memory namespace. Use one of: "
+                f"{', '.join(VectorMemory.DEFAULT_NAMESPACES)} (or an existing topic collection)."))
         doc_id = self.vector.store(namespace=namespace, text=text, importance=importance, pinned=pinned,
                                    kind=kind, tags=tags)
         return ToolResult(success=True, output=f"Stored memory record [{doc_id}] in namespace '{namespace}'.")
+
+    def memory_forget(self, about: str) -> ToolResult:
+        """Forget a subject when the user asks: its topic and conversation memories about it."""
+        from memory.forget import forget_about
+        if not (about or "").strip():
+            return ToolResult(success=False, output="", error="Say what to forget.")
+        r = forget_about(self.vector, self.graph, about, knowledge=self.knowledge)
+        if not r["topics"] and not r["records"]:
+            msg = f"Nothing stored about '{about}' was found to forget."
+        else:
+            parts = []
+            if r["topics"]:
+                parts.append("the topic " + ", ".join(f"'{t}'" for t in r["topics"]))
+            if r["records"]:
+                parts.append(f"{r['records']} conversation memor{'y' if r['records'] == 1 else 'ies'}")
+            msg = "Forgot " + " and ".join(parts) + "."
+        if r["kept_pinned"]:
+            msg += f" {r['kept_pinned']} pinned memor{'y was' if r['kept_pinned'] == 1 else 'ies were'} kept (unpin to forget)."
+        return ToolResult(success=True, output=msg)
 
     def memory_prune(self, namespace: str, doc_ids: List[str]) -> ToolResult:
         # VectorMemory notifies the KnowledgeStore, which drops copies / vector links and recounts
@@ -129,6 +153,33 @@ class MemoryTools:
                 f"Node: {n['node']['label']} ({n['node']['kind']}) | Edge: {n['src']} -> {n['relation']} -> {n['dst']}"
             )
         return ToolResult(success=True, output="\n".join(formatted))
+
+    def memory_explore(self, query: str) -> ToolResult:
+        """Walk Peter's knowledge graph for a question: the route from Peter through the subject
+        to the topic, the neighbouring topics activation spread to (and how strongly), and the
+        facts found there with their sources. Read-only: nothing is researched or reinforced."""
+        cog = self.cognition
+        if cog is None:
+            return ToolResult(success=False, output="", error="Knowledge graph is not available.")
+        try:
+            result = cog.graph_recall.recall(query, emit_events=True, touch=False)
+        except Exception as e:
+            return ToolResult(success=False, output="", error=f"Graph walk failed: {e}")
+        label = lambda nid: (self.graph.get_node(nid) or {}).get("label", nid)  # noqa: E731
+        lines = []
+        if result.route:
+            lines.append("Route: Peter -> " + " -> ".join(label(n) for n in result.route))
+        if result.activation:
+            act = sorted(result.activation.items(), key=lambda kv: -kv[1])
+            lines.append("Topics reached: " + ", ".join(f"{label(n)} ({a:.2f})" for n, a in act))
+        if result.resolution.unmatched:
+            lines.append("Not in memory yet: " + ", ".join(result.resolution.unmatched))
+        for i, h in enumerate(result.hits[:8], start=1):
+            src = (h.get("metadata") or {}).get("source_url", "")
+            lines.append(f"[{i}] ({h.get('node_label', '')}) {h['document'][:300]}" + (f" — {src}" if src else ""))
+        if not result.hits:
+            lines.append("No stored facts reached for this question.")
+        return ToolResult(success=True, output="\n".join(lines))
 
     # ------------------------------------------------------------------ skill tools
 
@@ -177,6 +228,14 @@ TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "importance": {"type": "number", "default": 0.5}, "pinned": {"type": "boolean", "default": False},
             "kind": {"type": "string", "default": "finding"}, "tags": {"type": "string", "default": ""}},
             "required": ["namespace", "text"]}},
+    "memory_forget": {
+        "name": "memory_forget",
+        "description": ("Forgets a subject when the user asks you to forget something: removes the topic "
+                        "and conversation memories about it. Pinned memories are kept. Use only when the "
+                        "user explicitly asks to forget or delete what you know about something."),
+        "parameters": {"type": "object", "properties": {
+            "about": {"type": "string", "description": "What to forget, in the user's words (e.g. 'my old address')."}},
+            "required": ["about"]}},
     "memory_prune": {
         "name": "memory_prune", "description": "Prunes unpinned memories by document IDs.",
         "parameters": {"type": "object", "properties": {
@@ -192,6 +251,14 @@ TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "parameters": {"type": "object", "properties": {
             "src_id": {"type": "string"}, "dst_id": {"type": "string"}, "relation": {"type": "string"}},
             "required": ["src_id", "dst_id", "relation"]}},
+    "memory_explore": {
+        "name": "memory_explore",
+        "description": ("Walks your knowledge graph for a question: which topic it reaches from you through "
+                        "its subject, which related topics the activation spreads to, and the stored facts "
+                        "with sources. Use it to check what you already know before delegating research."),
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "The question or topic to look up."}},
+            "required": ["query"]}},
     "graph_query": {
         "name": "graph_query", "description": "Queries connected neighbors in graph memory.",
         "parameters": {"type": "object", "properties": {

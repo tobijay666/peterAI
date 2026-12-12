@@ -6,6 +6,8 @@ import * as THREE from 'three';
 import type { GraphLayer } from './graphLayer';
 
 const MAX_LABELS = 18;
+const MAX_FAR = 10;          // cluster names (abstractions) shown from any distance
+const NEAR = 22;             // topic names appear once the camera is this close
 
 export class Labels {
   private el: HTMLDivElement;
@@ -31,9 +33,20 @@ export class Labels {
   }
 
   update(layer: GraphLayer, camera: THREE.Camera, w: number, h: number): void {
-    const nodes = layer.allNodes().filter(n => n.kind === 'entity' || n.kind === 'abstraction');
-    nodes.sort((a, b) => (b.usage_score ?? 0) - (a.usage_score ?? 0));
-    const ids = nodes.slice(0, MAX_LABELS).map(n => n.id);
+    // Level of detail: abstraction (cluster) names from far away, topic names up close
+    const visible = layer.allNodes().filter(n => (n.kind === 'entity' || n.kind === 'abstraction') && layer.isVisible(n.id));
+    const byUse = (a: { usage_score?: number }, b: { usage_score?: number }) => (b.usage_score ?? 0) - (a.usage_score ?? 0);
+    const far = visible.filter(n => n.kind === 'abstraction').sort(byUse).slice(0, MAX_FAR);
+    const near = visible.filter(n => {
+      if (n.kind !== 'entity') return false;
+      const p = layer.getPos(n.id);
+      return Boolean(p && p.distanceTo(camera.position) < NEAR);
+    }).sort(byUse);
+    // a small memory: every topic is named (nothing is far enough away to need hiding)
+    let ids = visible.length <= 24 ? visible.map(n => n.id)
+      : [...far, ...near].slice(0, MAX_LABELS).map(n => n.id);
+    // nothing close and no clusters yet: fall back to the most-used topics
+    if (!ids.length) ids = visible.sort(byUse).slice(0, 8).map(n => n.id);
     for (const extra of [this.hovered, this.focused]) if (extra && !ids.includes(extra)) ids.push(extra);
     let i = 0;
     for (const id of ids) {
@@ -44,7 +57,7 @@ export class Labels {
       if (this.v.z > 1 || this.v.z < -1) continue;
       const d = this.label(i++);
       d.textContent = n.label;
-      d.className = `mind-label tier-${n.tier}${id === this.hovered || id === this.focused ? ' active' : ''}`;
+      d.className = `mind-label tier-${n.tier} kind-${n.kind}${id === this.hovered || id === this.focused ? ' active' : ''}`;
       d.style.transform = `translate(${((this.v.x + 1) / 2) * w}px, ${((1 - this.v.y) / 2) * h - 16}px) translate(-50%, -100%)`;
       d.style.display = 'block';
     }

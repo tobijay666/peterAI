@@ -48,7 +48,7 @@ def test_system_bootstrap_and_integration(temp_dir):
 
     # 5. Router initialization
     router = LLMRouter("config/providers.yaml")
-    assert len(router.providers) == 4
+    assert set(router.providers) == {"ollama", "groq", "openrouter", "nvidia", "huggingface"}
 
     # 6. Tool Registry
     registry = ToolRegistry(guardrails=gm)

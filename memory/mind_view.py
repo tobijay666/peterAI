@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from core.cognition_config import cognition_config
 from memory.visual_style import visual_style
+from memory.vector_store import MemoryReadError
 
 # Agent nodes (researcher, librarian…) are plumbing, not knowledge: not drawn
 GRAPH_KINDS = ["entity", "abstraction", "curiosity", "skill"]
@@ -30,9 +31,12 @@ FIXED_STYLES = {
 }
 
 
-def _style_for(node: Dict[str, Any], pct: Dict[str, float]) -> Dict[str, Any]:
+def _style_for(node: Dict[str, Any], pct: Dict[str, float], now: Optional[float] = None) -> Dict[str, Any]:
     if node["kind"] in ("entity", "abstraction"):
-        return visual_style(pct.get(node["id"], 0.5), node.get("status", "active"))
+        from memory.visual_style import display_percentile
+        created = node.get("created_at")
+        age = (now - float(created)) / 86400.0 if (now is not None and created is not None) else None
+        return visual_style(display_percentile(pct.get(node["id"], 0.5), len(pct), age), node.get("status", "active"))
     return dict(FIXED_STYLES.get(node["kind"], FIXED_STYLES["skill"]))
 
 
@@ -141,6 +145,8 @@ def graph_snapshot(cognition: Any, include_sources: bool = False,
     nodes = [n for n in graph.all_nodes(kinds) if n.get("status") != "pruned"]
     scored = cognition.usage.recompute_all(persist=False)
     pct = {k: v["percentile"] for k, v in scored.items()}
+    from memory.visual_style import tolerant_percentiles
+    shown_pct = tolerant_percentiles({k: v["score"] for k, v in scored.items()})   # drawing only
     colls = {c["name"]: c for c in graph.list_collections()}
     layout = getattr(cognition, "layout", None)
     mode = layout_mode or cognition_config()["visual"].get("layout", "graph")
@@ -172,7 +178,7 @@ def graph_snapshot(cognition: Any, include_sources: bool = False,
     out_nodes: List[Dict[str, Any]] = []
     empty = 0
     for n in nodes:
-        style = _style_for(n, pct)
+        style = _style_for(n, shown_pct, graph._clock.now())
         if mode in ("tree", "cluster", "graph"):
             pos = tree_pos.get(n["id"], (0.0, 0.0, 0.0))
         else:
@@ -226,13 +232,17 @@ def node_detail(cognition: Any, node_id: str, max_records: int = 10) -> Optional
         return None
     scored = cognition.usage.recompute_all(persist=False)
     pct = {k: v["percentile"] for k, v in scored.items()}
-    style = _style_for(node, pct)
+    from memory.visual_style import tolerant_percentiles
+    style = _style_for(node, tolerant_percentiles({k: v["score"] for k, v in scored.items()}), graph._clock.now())
 
     records: List[Dict[str, Any]] = []
     coll_info = None
     ns = node.get("collection")
     if ns and vector.has_collection(ns):
-        recs = vector.get_all_records(ns)
+        try:
+            recs = vector.get_all_records(ns)
+        except MemoryReadError:
+            recs = []                      # unreadable right now: show the node without records
         recs.sort(key=lambda r: (-float(r["metadata"].get("confidence", 0.5)), r["id"]))
         coll_info = {"name": ns, "record_count": len(recs)}
         for r in recs[:max_records]:

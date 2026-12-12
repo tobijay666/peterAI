@@ -113,7 +113,9 @@ def test_henna_end_to_end(world):
     peter.run("what is henna?")
     assert graph.get_node("ent_henna")["access_count"] == before + 1
     assert len(w.web.searches) == searches_after_first
-    assert types(w.events, "traverse")[-1]["path"][0] == "ent_henna"
+    # the pulse runs down the stored route Peter -> subject -> henna
+    path = types(w.events, "traverse")[-1]["path"]
+    assert "ent_henna" in path
 
     # 3. Curiosity queue after the turn
     items = cog.after_turn("what is henna?", answer, turn_id="t1")

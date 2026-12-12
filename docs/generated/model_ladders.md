@@ -2,16 +2,20 @@
 
 Generated automatically from config/providers.yaml.
 
+### Ollama (Local)
+- `qwen3:8b`
+- `llama3.2:3b`
+- `llama3.1:8b`
+- `qwen2.5:7b`
+- `mistral:7b`
+- `phi3:mini`
+
 ### Groq
 - `openai/gpt-oss-120b`
 - `qwen/qwen3.8-27b`
 - `openai/gpt-oss-20b`
-- `canopylabs/orpheus-v1-english`
 
 ### OpenRouter
-- `google/gemini-2.5-flash`
-- `deepseek/deepseek-r1`
-- `anthropic/claude-3.5-sonnet`
 - `meta-llama/llama-3.3-70b-instruct`
 - `qwen/qwen-2.5-72b-instruct`
 

@@ -88,7 +88,10 @@ def test_neighbour_abstraction_is_traversed_at_lower_weight(stores, events):
     assert result.path == ["ent_henna", "abs_wedding_cultures"]
     assert result.edges == [eid]
     abs_hits = [h for h in result.hits if h["node_id"] == "abs_wedding_cultures"]
-    assert abs_hits and abs_hits[0]["score"] == pytest.approx(abs_hits[0]["raw_score"] * 0.6)
+    # searched at its activation: neighbour_weight (0.6) x the edge's strength (0.5..1.2)
+    level = result.activation["abs_wedding_cultures"]
+    assert 0.6 * 0.5 <= level <= 0.6 * 1.2
+    assert abs_hits and abs_hits[0]["score"] == pytest.approx(abs_hits[0]["raw_score"] * level, rel=1e-3)
     # neighbour is visited, not activated
     assert graph.get_node("abs_wedding_cultures")["access_count"] == 1
 

@@ -152,15 +152,25 @@ def test_hub_and_subject_survive_while_their_topic_is_used(stores, clock):
 
 
 def test_subjects_and_hubs_with_live_children_are_never_prune_candidates(stores, clock):
+    """Main subjects are never pruned. A hub stays while a child of it is still live; a whole
+    branch that has gone unused may fade, hub included (Phase 3: before, any hub with any
+    child was kept, so only leaves could ever be forgotten)."""
     from engine.sleep_cycle import SleepCycle
     cog = _cog(stores)
     _ctx(cog, "Saree", "Clothing", "Culture", ["A saree is a draped garment worn in South Asia."])
     clock.advance(400 * DAY)                                              # nothing touched for a long time
     cands, _ = SleepCycle(cog)._prune_candidates()
     ids = {n["id"] for n in cands}
-    assert cog.knowledge.find_node("Culture")["id"] not in ids
-    assert cog.knowledge.find_node("Clothing")["id"] not in ids          # still abstracts Saree
+    assert cog.knowledge.find_node("Culture")["id"] not in ids           # main subject
+    assert cog.knowledge.find_node("Clothing")["id"] in ids              # its only child is unused too
     assert cog.knowledge.find_node("Saree")["id"] in ids                  # the leaf itself may fade
+    # Once the child is used again, the hub above it stays
+    for _ in range(5):
+        cog.knowledge.usage.touch(cog.knowledge.find_node("Saree")["id"])
+    cands, _ = SleepCycle(cog)._prune_candidates()
+    ids = {n["id"] for n in cands}
+    assert cog.knowledge.find_node("Saree")["id"] not in ids
+    assert cog.knowledge.find_node("Clothing")["id"] not in ids          # still abstracts a live topic
 
 
 # ------------------------------------------------------------------ 18. upsert_node keeps what it is not given
@@ -373,12 +383,13 @@ def test_removing_a_topic_removes_its_question_nodes_and_orphans_stay_out_of_sub
     gap = cog.curiosity.add("Who is Basil Hallward?", None, 0.5, topic="Basil Hallward", gap=True)
     cog.knowledge.remove_node(saree["id"])
     assert g.get_node(f"cur_{item['id']}") is None and cog.curiosity.get(item["id"]) is None
-    assert g.get_node(f"cur_{gap['id']}") is not None                 # a pending gap question stays
+    # a pending gap question about nothing known stays queued, without a floating node
+    assert cog.curiosity.get(gap["id"])["status"] == "pending"
+    assert g.get_node(f"cur_{gap['id']}") is None
     cog.attach_orphans()
     for e in g.list_edges():
         if e["relation"] == "abstracts":
             assert g.get_node(e["dst"])["kind"] in ("entity", "abstraction")
-    assert not g.edges_of(f"cur_{gap['id']}")
 
 
 def test_sleep_prune_removes_question_nodes_of_finished_items(stores):

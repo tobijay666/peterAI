@@ -3,6 +3,8 @@
 import logging
 import re
 import sys
+from pathlib import Path
+from typing import Optional
 
 
 class SecretScrubbingFormatter(logging.Formatter):
@@ -23,7 +25,14 @@ class SecretScrubbingFormatter(logging.Formatter):
         return formatted
 
 
-def setup_logger(log_level: str = "INFO", trace_file: str = "peter_trace.log") -> logging.Logger:
+def _default_trace_file() -> str:
+    # Under the data root (gitignored), not the repo root: the trace grew to megabytes there
+    from core.paths import data_path
+    return str(data_path("logs", "peter_trace.log"))
+
+
+def setup_logger(log_level: str = "INFO", trace_file: Optional[str] = None) -> logging.Logger:
+    trace_file = trace_file or _default_trace_file()
     logger = logging.getLogger("peter")
     logger.setLevel(logging.DEBUG)
     logger.handlers.clear()
@@ -37,7 +46,10 @@ def setup_logger(log_level: str = "INFO", trace_file: str = "peter_trace.log") -
 
     # File Trace Handler (DEBUG+)
     try:
-        file_handler = logging.FileHandler(trace_file, encoding="utf-8")
+        from logging.handlers import RotatingFileHandler
+        Path(trace_file).parent.mkdir(parents=True, exist_ok=True)
+        # 5 MB per file, 3 old files kept
+        file_handler = RotatingFileHandler(trace_file, maxBytes=5_000_000, backupCount=3, encoding="utf-8")
         file_handler.setLevel(logging.DEBUG)
         file_fmt = SecretScrubbingFormatter(
             "%(asctime)s [%(levelname)s] [%(name)s:%(filename)s:%(lineno)d] %(message)s"

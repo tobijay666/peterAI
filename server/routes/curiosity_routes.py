@@ -32,7 +32,7 @@ def _engine(user: UserContext):
 
 
 @router.get("")
-async def list_curiosity(status: str = "pending", limit: int = 50,
+def list_curiosity(status: str = "pending", limit: int = 50,
                          user: UserContext = Depends(get_current_user)) -> Dict[str, Any]:
     if status not in ("pending", "researching", "done", "dismissed", "dropped"):
         raise HTTPException(status_code=400, detail="Unknown status.")
@@ -45,7 +45,7 @@ class CuriosityAction(BaseModel):
 
 
 @router.post("/{item_id}")
-async def act_on_curiosity(item_id: str, body: CuriosityAction,
+def act_on_curiosity(item_id: str, body: CuriosityAction,
                            user: UserContext = Depends(get_current_user)) -> Dict[str, Any]:
     engine = _engine(user)
     if body.action == "boost":

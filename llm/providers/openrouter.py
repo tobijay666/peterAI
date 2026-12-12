@@ -6,9 +6,10 @@ from typing import List, Optional
 import requests
 from core.clock import SystemClock
 from core.logger import logger
+from core.paths import data_path
 from llm.providers.base import BaseProvider
 
-CACHE_FILE = Path("data/openrouter_models_cache.json")
+CACHE_FILE = data_path("openrouter_models_cache.json")
 CACHE_TTL_SECONDS = 15 * 86400  # 15 days
 
 
@@ -21,22 +22,21 @@ class OpenRouterProvider(BaseProvider):
         api_key_env: str = "OPENROUTER_API_KEY",
         models: Optional[List[str]] = None,
         priority: int = 30,
+        timeout: Optional[float] = None,
         cache_path: Optional[Path] = None,
     ):
         self.cache_path = cache_path or CACHE_FILE
-        if models is None:
-            models = self.get_cached_or_remote_models()
-
         super().__init__(
-            name=name, base_url=base_url, api_key_env=api_key_env, models=models, priority=priority
+            name=name, base_url=base_url, api_key_env=api_key_env, models=models or [], priority=priority,
+            timeout=timeout,
         )
+        if models is None:
+            self.models = self.get_cached_or_remote_models()
 
     def get_cached_or_remote_models(self, force_refresh: bool = False) -> List[str]:
         """Loads models from local cache if within 15 days TTL, otherwise fetches from API."""
         default_fallback = [
             "meta-llama/llama-3.3-70b-instruct",
-            "deepseek/deepseek-r1",
-            "anthropic/claude-3.5-sonnet",
             "google/gemini-2.5-flash",
             "qwen/qwen-2.5-72b-instruct",
         ]

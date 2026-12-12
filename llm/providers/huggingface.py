@@ -1,6 +1,6 @@
 """HuggingFace Inference API provider implementation."""
 
-from typing import List
+from typing import List, Optional
 from llm.providers.base import BaseProvider
 
 
@@ -13,6 +13,7 @@ class HuggingFaceProvider(BaseProvider):
         api_key_env: str = "HF_API_KEY",
         models: List[str] = None,
         priority: int = 40,
+        timeout: Optional[float] = None,
     ):
         if models is None:
             models = [
@@ -21,5 +22,6 @@ class HuggingFaceProvider(BaseProvider):
                 "Qwen/Qwen2.5-72B-Instruct",
             ]
         super().__init__(
-            name=name, base_url=base_url, api_key_env=api_key_env, models=models, priority=priority
+            name=name, base_url=base_url, api_key_env=api_key_env, models=models, priority=priority,
+            timeout=timeout,
         )

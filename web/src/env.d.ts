@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 /**
  * Ambient type declarations for CDN globals and packages
  * that lack complete type definitions.

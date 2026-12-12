@@ -16,6 +16,8 @@ export type MindEvent = {
 };
 
 type Listener = (ev: MindEvent) => void;
+export type SocketStatus = 'connecting' | 'open' | 'reconnecting' | 'closed';
+type StatusListener = (s: SocketStatus) => void;
 
 export class PeterSocket {
   /** Public so the replay panel can drive the same handlers */
@@ -23,6 +25,29 @@ export class PeterSocket {
 
   private ws:       WebSocket | null = null;
   private _backoff: number           = 1000;
+  private _closed = false;
+  private _status: SocketStatus = 'connecting';
+  private statusListeners: StatusListener[] = [];
+
+  get status(): SocketStatus { return this._status; }
+
+  /** Connection state changes (drives the topbar pill and the offline banner). */
+  onStatus(fn: StatusListener): () => void {
+    this.statusListeners.push(fn);
+    fn(this._status);
+    return () => { const i = this.statusListeners.indexOf(fn); if (i !== -1) this.statusListeners.splice(i, 1); };
+  }
+
+  private setStatus(s: SocketStatus): void {
+    if (s === this._status) return;
+    this._status = s;
+    this.statusListeners.forEach(fn => { try { fn(s); } catch { /* ignore */ } });
+  }
+
+  /** Feed an event to every listener as if it came from the server (replays). */
+  dispatch(ev: MindEvent): void {
+    this.listeners.forEach(fn => { try { fn(ev); } catch { /* ignore */ } });
+  }
 
   constructor() { this._connect(); }
 
@@ -46,20 +71,21 @@ export class PeterSocket {
       try {
         const ev: MindEvent = JSON.parse(e.data as string);
         if (ev.type === 'ping') return;          // keepalive — ignore
-        this.listeners.forEach(fn => { try { fn(ev); } catch { /* ignore */ } });
+        this.dispatch(ev);
       } catch { /* malformed frame */ }
     };
 
     this.ws.onclose = () => {
-      if (!getStoredToken()) return;             // signed out — stop reconnecting
+      if (this._closed || !getStoredToken()) { this.setStatus('closed'); return; }  // signed out — stop reconnecting
+      this.setStatus('reconnecting');
       setTimeout(() => {
         this._backoff = Math.min(this._backoff * 2, 30_000);
         this._connect();
       }, this._backoff);
     };
 
-    this.ws.onopen = () => { this._backoff = 1000; };
+    this.ws.onopen = () => { this._backoff = 1000; this.setStatus('open'); };
   }
 
-  close(): void { this.ws?.close(); }
+  close(): void { this._closed = true; this.ws?.close(); }
 }

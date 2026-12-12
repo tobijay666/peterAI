@@ -11,10 +11,16 @@ class FakeVectorMemory:
     def __init__(self, records):
         self.records = records
 
-    def recall(self, namespace: str, query: str, n_results: int = 5):
+        self.touched = []
+
+    def recall(self, namespace: str, query: str, n_results: int = 5, touch: bool = True):
         # Return records that belong to the namespace
         res = [r for r in self.records if r.get("_ns", "peter") == namespace]
         return res[:n_results]
+
+    def touch(self, namespace, ids):
+        self.touched.extend(ids)
+        return len(ids)
 
 def test_context_builder_budget_and_trust():
     records = [

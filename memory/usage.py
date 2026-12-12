@@ -112,8 +112,17 @@ class UsageTracker:
     def percentile_of(self, node_id: str) -> float:
         return self.recompute_all(persist=False).get(node_id, {}).get("percentile", 0.5)
 
+    def display_percentile_of(self, node: Dict[str, Any], scored: Optional[Dict[str, Dict[str, float]]] = None) -> float:
+        """The percentile the mind view draws a node at (visual_style.display_percentile)."""
+        from memory.visual_style import display_percentile, tolerant_percentiles
+        scored = scored if scored is not None else self.recompute_all(persist=False)
+        raw = tolerant_percentiles({k: v["score"] for k, v in scored.items()}).get(node["id"], 0.5)
+        created = node.get("created_at")
+        age = (self._clock.now() - float(created)) / 86400.0 if created is not None else None
+        return display_percentile(raw, len(scored), age)
+
     def style_of(self, node: Dict[str, Any], percentile: Optional[float] = None) -> Dict[str, Any]:
-        p = self.percentile_of(node["id"]) if percentile is None else percentile
+        p = self.display_percentile_of(node) if percentile is None else percentile
         return visual_style(p, node.get("status", "active"), self.cfg)
 
     def touch(self, node_id: str, turn_id: str = "", emit_event: bool = True) -> Optional[Dict[str, Any]]:
@@ -125,7 +134,7 @@ class UsageTracker:
         self.graph.set_node_fields(node_id, usage_score=score)
         node["usage_score"] = score
         if emit_event:
-            pct = self.percentile_of(node_id)
+            pct = self.display_percentile_of(node)
             style = visual_style(pct, node.get("status", "active"), self.cfg)
             emit("node_touched", user_id=self.graph.user_id, turn_id=turn_id, node_id=node_id,
                  usage_score=round(score, 4), percentile=round(pct, 4), tier=style["tier"],

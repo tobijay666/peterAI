@@ -2,6 +2,24 @@
 
 Peter is a locally-executing, multi-agent AI assistant harness designed for Sir Anton. It coordinates a fleet of specialist agents (**Researcher**, **FileSystem**, **Librarian**, **DevOps**, **QA**, **Voice**) orchestrated by a central conversational front-end named **Peter**.
 
+## Quick start (any computer: Windows, macOS or Linux)
+
+You need **Python 3.10+**, **Node.js 18+** (https://nodejs.org, LTS) and **Git**.
+
+```bash
+git clone https://github.com/tobijay666/peterAI.git
+cd peterAI
+git checkout visualization2
+python setup_peter.py        # once: virtual env, packages, web console, .env (asks for an API key)
+python run_peter.py          # starts Peter and opens http://localhost:8000
+```
+In the browser choose **Create an account**, then sign in. Every account has its own private memory.
+
+Peter needs a language model: either an API key (setup asks; a free Groq key from
+https://console.groq.com/keys is enough), or Ollama on the same computer
+(https://ollama.com/download, then `ollama pull qwen3:8b`). Keys stay in `.env`, which is never committed.
+On Windows use `py` instead of `python` if `python` opens the Microsoft Store.
+
 ## How to Work in the REPO:
 1. Create a branch for your self or for a given ISSUE. 
 2. Once the update or the fix has been provided the work can be published as a PR, to the "working" Branch.
@@ -39,17 +57,37 @@ python -m venv .venv
 # Activate environment (Windows)
 .venv\Scripts\activate
 
-# Install dependencies
-pip install -r requirements.txt
+# Install everything (core, web server, voice, tests) INSIDE the venv
+pip install -r requirements-all.txt
+python -m playwright install chromium      # browser for the UI smoke test
+
+# Download the voice models (Piper TTS + Whisper STT, ~520 MB, once)
+python scripts/setup_voice.py
+
+# Web console packages (Node.js 18+)
+cd web && npm install && cd ..
 ```
 
 ### 3. Environment Configuration
-Copy `.env.example` to `.env` and fill in your LLM API keys:
+Copy `.env.example` to `.env`, then fill in at least one LLM API key (or run Ollama locally) and a long random `JWT_SECRET`:
 ```bash
 cp .env.example .env
+python -c "import secrets; print(secrets.token_urlsafe(48))"     # a value for JWT_SECRET
 ```
+There are no users to configure: open the web console and choose **Create an account**.
+Accounts are stored in `data/accounts.db`; set `ALLOW_SIGNUP=false` to stop new sign-ups.
+Feature switches (all in `.env`): `VOICE_MODE`, `PROACTIVITY_MODE` (`off | shadow | on`), `CHAT_STREAMING`, `MIND_V2`.
 
 ### 4. Running Peter AI
+Web console (recommended):
+```bash
+cd web && npm run build && cd ..
+uvicorn server.app:app --port 8000          # open http://localhost:8000
+```
+Development with live reload: run `uvicorn server.app:app --reload --port 8000` and, in a second terminal, `cd web && npm run dev` (open http://localhost:5173).
+The microphone only works on `localhost` or HTTPS.
+
+Terminal REPL:
 ```bash
 python peter.py
 ```

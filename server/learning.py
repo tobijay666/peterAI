@@ -38,6 +38,9 @@ class LearningService:
     def __init__(self, user_ctx: UserContext, peter: Any) -> None:
         self._ctx = user_ctx
         self._peter = peter
+        # This service stores every chat turn; stop Peter's agent loop storing it a second time
+        if hasattr(peter, "record_turns"):
+            peter.record_turns = False
         self._lock = threading.Lock()
         # Simple in-process keyword → count map for micro-clustering
         self._topic_counts: Dict[str, int] = {}
@@ -53,6 +56,9 @@ class LearningService:
         task_id: str,
     ) -> None:
         """Called after every successful chat turn.  Never raises."""
+        from agents.base import is_canned_reply
+        if is_canned_reply(peter_reply):
+            return        # a blocked / failed turn's fixed reply is not something to learn
         threading.Thread(
             target=self._process,
             args=(user_msg, peter_reply, task_id),
@@ -137,22 +143,29 @@ class LearningService:
         if not topic:
             return
 
+        # Counts live in the user's graph database, so a restart (or the pool reaping an idle
+        # user) neither resets them nor lets the same skill be created again later.
+        graph = self._peter.graph
+        key = f"topic_count:{topic}"
         with self._lock:
-            self._topic_counts[topic] = self._topic_counts.get(topic, 0) + 1
-            count = self._topic_counts[topic]
+            try:
+                count = int(graph.get_meta(key) or 0) + 1
+                graph.set_meta(key, str(count))
+            except Exception:
+                self._topic_counts[topic] = self._topic_counts.get(topic, 0) + 1
+                count = self._topic_counts[topic]
 
-        # Only on exact threshold crossing (not every turn after)
-        if count != CLUSTER_MIN:
+        if count < CLUSTER_MIN:
             return
 
         uid = self._ctx.user_id
-        logger.info(f"[learning] topic '{topic}' crossed threshold → creating candidate skill")
-
         try:
             from memory.skills import SkillStore
-            graph = self._peter.graph
             skill_store = SkillStore(graph)
             trigger = f"help with {topic}"
+            if skill_store.find_by_trigger(trigger) is not None:
+                return                       # already learned; nothing new to announce
+            logger.info(f"[learning] topic '{topic}' crossed threshold → creating candidate skill")
             plan_template = [
                 {"step": "recall", "query": topic},
                 {"step": "answer", "topic": topic},
@@ -163,6 +176,7 @@ class LearningService:
                 source_task_ids=[task_id],
                 created_by="learning_service",
             )
+            skill_store.sync_trigger_records(self._peter.vector)   # so recall can offer it
 
             # Emit a skill_created event so the 3-D knowledge graph reacts
             emit(
@@ -205,35 +219,5 @@ def get_memory_stats(peter: Any, user_ctx: UserContext) -> Dict[str, Any]:
     return stats
 
 
-# ------------------------------------------------------------------
-# Simple keyword topic extraction
-# ------------------------------------------------------------------
-
-_STOP = {
-    "a", "an", "the", "is", "are", "was", "were", "be", "been",
-    "do", "does", "did", "have", "has", "had", "will", "would",
-    "could", "should", "may", "might", "shall", "can", "need",
-    "how", "what", "when", "where", "why", "who", "which",
-    "i", "you", "he", "she", "it", "we", "they", "me", "him",
-    "her", "us", "them", "my", "your", "his", "its", "our", "their",
-    "this", "that", "these", "those", "and", "or", "but", "so",
-    "for", "of", "to", "in", "on", "at", "by", "from", "with",
-    "about", "please", "help", "tell", "explain", "give", "make",
-    "get", "let", "want", "need", "like", "just", "also", "very",
-    "much", "more", "most", "some", "any", "all", "no", "not",
-    "peter", "ai",
-}
-
-
-def _extract_topic(text: str) -> str:
-    """Return a normalised 1-3 word topic key, or '' if extraction fails."""
-    words = re.findall(r"[a-zA-Z]+", text.lower())
-    keywords = [w for w in words if w not in _STOP and len(w) > 3]
-    if not keywords:
-        return ""
-    # Use up to 2 most frequent keywords as the topic key
-    freq: Dict[str, int] = {}
-    for w in keywords:
-        freq[w] = freq.get(w, 0) + 1
-    top = sorted(freq, key=lambda w: -freq[w])[:2]
-    return " ".join(sorted(top))
+# Topic extraction lives in memory.topics (also used by consolidation)
+from memory.topics import _STOP, _extract_topic  # noqa: E402,F401

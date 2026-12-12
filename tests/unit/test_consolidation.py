@@ -32,6 +32,9 @@ class FakeVectorMemory:
         self.importance_adjustments.append((rid, delta))
         return True
 
+    def update_metadata(self, namespace, rid, **fields):
+        return True
+
     def _get_or_create_collection(self, namespace):
         m = MagicMock()
         m.update = MagicMock()

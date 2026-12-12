@@ -30,7 +30,7 @@ class LibrarianAgent(BaseAgent):
             agent_id="librarian",
             name="Librarian",
             system_prompt=system_prompt,
-            policy=["groq", "nvidia", "openrouter", "huggingface"],
+            policy=["groq", "nvidia", "openrouter", "huggingface", "ollama"],
             tool_names=[
                 "memory_recall",
                 "memory_store",

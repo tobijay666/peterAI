@@ -9,6 +9,7 @@ to the ContextBuilder, so BaseAgent picks it up automatically.
 """
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -23,7 +24,11 @@ from memory.graph_store import GraphMemory
 from memory.knowledge import KnowledgeStore
 from memory.sufficiency import SufficiencyChecker, SufficiencyVerdict
 from memory.usage import UsageTracker
-from memory.vector_store import VectorMemory
+from memory.vector_store import MemoryReadError, VectorMemory
+
+
+# Where a topic goes when no subject can be named for it (no LLM, offline, odd topic)
+FALLBACK_SUBJECT = "General knowledge"
 
 
 @dataclass
@@ -71,6 +76,9 @@ class CognitiveMemory:
         self.research = research          # ResearchPipeline (Stage 3), optional
         self.curiosity = curiosity        # CuriosityEngine (Stage 4), optional
         self._inflight: set = set()
+        # Gap topics whose research found nothing this turn: query -> [(topic, aspect)].
+        # after_turn() gives them a second chance with the sources Peter's answer cites.
+        self._failed_gaps: Dict[str, List[tuple]] = {}
         self._lock = threading.Lock()
         self.last_research_thread: Optional[threading.Thread] = None
         # Existing users' graphs: alias keys, hierarchy repair, alias index (once per graph)
@@ -122,6 +130,12 @@ class CognitiveMemory:
         unknown = list(result.unmatched_terms)
         if verdict.reason == "no_node":
             return unknown[:1]
+        # A topic reached only by meaning (tree walk, a similar record) is context, not the
+        # thing asked about: "quixote9 trivia" must become its own topic, not more research
+        # on the nearest similar one
+        by_name = [m for m in getattr(result.resolution, "matched", []) if getattr(m, "via", "") not in ("tree", "records")]
+        if unknown and not by_name:
+            return unknown[:1]
         if verdict.reason == "llm_judge":
             named = [m for m in verdict.missing_aspects if m in unknown]
             if named:
@@ -151,8 +165,10 @@ class CognitiveMemory:
                 self.fill_hubs_now(hubs, turn_id=turn_id)     # Part B: never an empty hub
 
     def _link_context(self, result: GraphRecallResult, primary_id: str, turn_id: str, hubs: List[str]) -> None:
-        for n in result.matched_nodes:
-            if n["id"] != primary_id:
+        for m in getattr(result.resolution, "matched", []):
+            n = getattr(m, "node", None)
+            # only topics the question names; one reached by meaning alone is no relation
+            if n and n["id"] != primary_id and getattr(m, "via", "") not in ("tree", "records"):
                 self.knowledge.link(primary_id, n["id"], "related_to", turn_id=turn_id)
         category = (getattr(result.resolution, "category", "") or "").strip()
         subject = (getattr(result.resolution, "subject", "") or "").strip()
@@ -236,9 +252,13 @@ class CognitiveMemory:
                         break
             except Exception:
                 pass
-            # 2) ask the LLM, reusing an existing subject name when it fits
+            # 2) ask the LLM, reusing an existing subject name when it fits; with no usable
+            #    answer (no LLM, offline) the catch-all subject, so nothing is left floating.
+            #    Sleep's abstraction step regroups it later.
             if target is None:
                 name = self.resolver.subject_for(label, [s["label"] for s in subjects.values()])
+                if not name:
+                    name = FALLBACK_SUBJECT
                 if name and name.lower() != label.strip().lower():
                     try:
                         top, made = self.knowledge.ensure_node(name, kind="abstraction", turn_id=turn_id,
@@ -308,7 +328,10 @@ class CognitiveMemory:
                 break
             if not kid or kid.get("kind") not in ("entity", "abstraction") or not kid.get("collection"):
                 continue
-            recs = [r for r in self.vector.get_all_records(kid["collection"]) if r.get("embedding")]
+            try:
+                recs = [r for r in self.vector.get_all_records(kid["collection"]) if r.get("embedding")]
+            except MemoryReadError:
+                continue                   # skip this member now; never copy from a failed read
             if not recs:
                 continue
             arr = np.asarray([r["embedding"] for r in recs], dtype=float)
@@ -342,16 +365,44 @@ class CognitiveMemory:
         out = {"node_id": node["id"], "aggregated": 0, "researched": 0}
         if self.is_hub(node):
             out["aggregated"] = self.aggregate_hub(node, turn_id=turn_id)
-        thin = int(cognition_config()["fill"].get("thin_records", 3))
+        fcfg = cognition_config()["fill"]
+        thin = int(fcfg.get("thin_records", 3))
         if (research and self.research is not None and cognition_config()["research"].get("enabled", True)
-                and self.own_record_count(node) < thin):
+                and self.own_record_count(node) < thin and self._fill_allowed(node)):
             try:
                 r = self.research.research(node["label"], question=self.overview_question(node), turn_id=turn_id,
                                            budget=budget, target_node=self.graph.get_node(node["id"]) or node)
                 out["researched"] = r.records_stored
+                if not getattr(r, "deferred", False):
+                    self._note_fill(node, r.records_stored)
             except Exception as e:
                 logger.warning(f"CognitiveMemory: filling '{node.get('label')}' failed: {e}")
+                self._note_fill(node, 0)
         return out
+
+    # A thin topic is researched at most once per fill.retry_days, and dropped from filling
+    # after fill.max_attempts researches in a row found nothing (it was retried every cycle).
+    def _fill_state(self, node: Dict[str, Any]) -> Dict[str, Any]:
+        import json as _json
+        try:
+            return _json.loads(self.graph.get_meta(f"fill:{node['id']}") or "{}")
+        except Exception:
+            return {}
+
+    def _fill_allowed(self, node: Dict[str, Any]) -> bool:
+        fcfg = cognition_config()["fill"]
+        st = self._fill_state(node)
+        if int(st.get("misses", 0)) >= int(fcfg.get("max_attempts", 3)):
+            return False
+        last = st.get("last_at")
+        return last is None or (self.graph._clock.now() - float(last)) >= float(fcfg.get("retry_days", 7)) * 86400.0
+
+    def _note_fill(self, node: Dict[str, Any], records: int) -> None:
+        import json as _json
+        st = self._fill_state(node)
+        st["last_at"] = self.graph._clock.now()
+        st["misses"] = 0 if records > 0 else int(st.get("misses", 0)) + 1
+        self.graph.set_meta(f"fill:{node['id']}", _json.dumps(st))
 
     def fill_hubs_now(self, hub_ids: List[str], turn_id: str = "") -> None:
         """Chat: hubs/subjects made for this turn get their members' knowledge at once; with
@@ -405,6 +456,64 @@ class CognitiveMemory:
             except Exception as e:
                 logger.debug(f"CognitiveMemory: could not queue '{term}': {e}")
 
+    def birth_topic(self, topic: str, result: Optional[GraphRecallResult] = None,
+                    turn_id: str = "") -> Optional[Dict[str, Any]]:
+        """Create (or find) a topic node and wire it in at once: its field hub and main subject
+        from the question (resolver category / subject), else the closest subject by meaning or
+        one the LLM names. None when the topic is refused or no collection can be made."""
+        from memory.knowledge import MemoryRetired
+        from memory.topic_guard import TopicRejected
+        from memory.vector_store import BudgetExceeded
+        try:
+            node, _created = self.knowledge.ensure_node(topic, turn_id=turn_id)
+        except (TopicRejected, BudgetExceeded, MemoryRetired) as e:
+            logger.info(f"CognitiveMemory: topic '{topic}' not created: {e}")
+            return None
+        if result is not None:
+            try:
+                self.link_context(result, node["id"], turn_id=turn_id)
+            except Exception as e:
+                logger.debug(f"CognitiveMemory: placing '{topic}' from the question failed: {e}")
+        from memory.connectivity import reaches_self
+        if not reaches_self(self.graph, node["id"]):
+            try:
+                self.attach_orphans(turn_id=turn_id)
+            except Exception as e:
+                logger.debug(f"CognitiveMemory: attaching '{topic}' failed: {e}")
+        return self.graph.get_node(node["id"]) or node
+
+    def retire(self) -> None:
+        """This memory was reset: drop pending second-chance research and in-flight topics,
+        and make the store refuse new knowledge, so nothing still running (a research
+        thread, a sleep step, the end of a turn) writes a forgotten topic back."""
+        self.knowledge.retired = True
+        with self._lock:
+            self._failed_gaps.clear()
+            self._inflight.clear()
+
+    def retire_stores(self) -> None:
+        """After the reset itself: this Peter's stores take no more writes at all (episodes,
+        nodes, edges, meta). The pool then builds a fresh Peter on the same folders."""
+        self.retire()
+        self.vector.retired = True
+        self.graph.retired = True
+
+    def _research(self, topic: str, **kw: Any) -> Any:
+        """research.research(), leaving out keywords an older/test pipeline does not take."""
+        from llm.providers.base import _supports_kwarg
+        fn = self.research.research
+        kw = {k: v for k, v in kw.items() if k not in ("target_node", "extra_urls") or _supports_kwarg(fn, k)}
+        return fn(topic, **kw)
+
+    def connect(self, turn_id: str = "", budget: Any = None) -> Dict[str, int]:
+        """Restore 'every node reaches Peter' (memory.connectivity.repair)."""
+        from memory.connectivity import repair
+        try:
+            return repair(self, turn_id=turn_id, budget=budget)
+        except Exception as e:
+            logger.warning(f"CognitiveMemory: connectivity repair failed: {e}")
+            return {}
+
     def handle_gap(self, query: str, result: GraphRecallResult, verdict: SufficiencyVerdict,
                    turn_id: str = "") -> GapOutcome:
         topics = self.gap_topics(result, verdict)
@@ -426,13 +535,25 @@ class CognitiveMemory:
             total = 0
             try:
                 for t in fresh:
-                    out = self.research.research(t, question=query, missing_aspects=[aspect] if aspect else [],
-                                                 turn_id=turn_id)
+                    # The topic is born connected (Peter -> subject -> topic) before any web
+                    # request, so the mind shows it in place while research fills it, and a
+                    # failed search leaves a waiting topic instead of deleting it
+                    born = self.birth_topic(t, result, turn_id=turn_id)
+                    out = self._research(t, question=query, missing_aspects=[aspect] if aspect else [],
+                                         turn_id=turn_id, target_node=born)
                     total += out.records_stored
+                    if born is not None and not out.records_stored:
+                        self._note_fill(born, 0)              # counts as one research attempt
+                    if not out.records_stored and not getattr(out, "deferred", False):
+                        with self._lock:
+                            self._failed_gaps.setdefault(query.strip(), []).append((t, aspect))
+                            while len(self._failed_gaps) > 20:          # bounded: oldest first
+                                self._failed_gaps.pop(next(iter(self._failed_gaps)))
                     node_id = getattr(out, "node_id", None)
                     if node_id:
                         self.link_context(result, node_id, turn_id=turn_id)
                     self.queue_secondary(result, t, node_id, turn_id=turn_id)
+                self.connect(turn_id=turn_id)
                 if self.async_research and total:
                     self._deliver_followup(query, turn_id)
             except Exception as e:
@@ -460,9 +581,121 @@ class CognitiveMemory:
         except Exception as e:
             logger.warning(f"CognitiveMemory: follow-up answer failed: {e}")
 
+    # ------------------------------------------------------------------ delegated research
+
+    def learn_from_research(self, query: str, answer: str, urls: Optional[List[str]] = None,
+                            turn_id: str = "", task_id: Optional[str] = None,
+                            background: Optional[bool] = None) -> Optional[threading.Thread]:
+        """The Researcher agent's work becomes knowledge, not only a conversation record.
+
+        The delegated question names a topic (resolver); the topic is born connected
+        (birth_topic) and the pages the Researcher read or cited go through the research
+        pipeline - fetched, screened, split into claims, corroborated, stored with sources -
+        so the answer's own words are never stored as fact. The task node is linked to the
+        topic it researched. Runs in the background by default (the answer is not held up;
+        the mind shows the topic filling while Peter replies). Returns the thread, if any."""
+        if self.research is None or not cognition_config()["research"].get("enabled", True):
+            return None
+        pages: List[str] = []
+        for u in list(urls or []) + cited_urls(answer, limit=8):
+            if isinstance(u, str) and u.startswith("http") and u not in pages:
+                pages.append(u)
+
+        def run() -> None:
+            try:
+                result = self.graph_recall.recall(query, turn_id=turn_id, emit_events=False, touch=False)
+            except Exception as e:
+                logger.debug(f"CognitiveMemory: resolving delegated research failed: {e}")
+                return
+            by_name = [m.node for m in result.resolution.matched
+                       if getattr(m, "node", None) and getattr(m, "via", "") not in ("tree", "records")]
+            topic = (by_name[0]["label"] if by_name else
+                     (result.resolution.unmatched[0] if result.resolution.unmatched else ""))
+            if not topic:
+                logger.info(f"CognitiveMemory: delegated research '{query[:60]}' names no topic; not stored")
+                return
+            with self._lock:
+                if topic.lower() in self._inflight:
+                    return
+                self._inflight.add(topic.lower())
+            try:
+                node = self.birth_topic(topic, result, turn_id=turn_id)
+                if node is None:
+                    return
+                if task_id and self.graph.get_node(task_id) is not None:
+                    self.graph.link_once(task_id, node["id"], "researched")      # plumbing, not drawn
+                out = self._research(topic, question=query, turn_id=turn_id, extra_urls=pages[:6],
+                                     target_node=node)
+                self._note_fill(node, out.records_stored)
+                if out.records_stored:
+                    with self._lock:          # no second chance needed for a topic now filled
+                        for k in list(self._failed_gaps):
+                            self._failed_gaps[k] = [x for x in self._failed_gaps[k] if x[0].lower() != topic.lower()]
+                            if not self._failed_gaps[k]:
+                                self._failed_gaps.pop(k)
+                logger.info(f"CognitiveMemory: researcher's work on '{topic}' -> {out.records_stored} records "
+                            f"({len(pages)} pages offered)")
+                self.connect(turn_id=turn_id)
+            except Exception as e:
+                logger.warning(f"CognitiveMemory: learning from delegated research failed: {e}")
+            finally:
+                with self._lock:
+                    self._inflight.discard(topic.lower())
+
+        if background is None:
+            background = True
+        if background:
+            th = threading.Thread(target=run, daemon=True, name="ResearchThread")
+            self.last_research_thread = th
+            th.start()
+            return th
+        run()
+        return None
+
     # ------------------------------------------------------------------ Stage 4
 
+    def retry_failed_gaps(self, query: str, reply: str, turn_id: str = "") -> int:
+        """Second chance for gap topics whose research stored nothing during the turn.
+
+        If Peter's answer (often written by the Researcher agent) cites web pages, those
+        pages are read through the same pipeline: fetched, screened, split into claims,
+        corroborated. Peter's own text is never stored as knowledge. With no citations
+        the topic is researched once more by search alone (the search engine is often
+        only briefly rate-limited). Returns the records stored."""
+        with self._lock:
+            failed = self._failed_gaps.pop((query or "").strip(), [])
+        if not failed or self.research is None:
+            return 0
+        urls = cited_urls(reply)
+        total = 0
+        for topic, aspect in failed:
+            with self._lock:
+                if topic.lower() in self._inflight:
+                    continue
+                self._inflight.add(topic.lower())
+            try:
+                existing = self.birth_topic(topic, None, turn_id=turn_id)
+                out = self._research(topic, question=query, missing_aspects=[aspect] if aspect else [],
+                                     turn_id=turn_id, extra_urls=urls, target_node=existing)
+                total += out.records_stored
+                if existing is not None:
+                    self._note_fill(existing, out.records_stored)
+                logger.info(f"CognitiveMemory: second-chance research for '{topic}' "
+                            f"({len(urls)} cited pages) stored {out.records_stored} records")
+            except Exception as e:
+                logger.warning(f"CognitiveMemory: second-chance research for '{topic}' failed: {e}")
+            finally:
+                with self._lock:
+                    self._inflight.discard(topic.lower())
+        return total
+
     def after_turn(self, query: str, reply: str, turn_id: str = "") -> List[Dict[str, Any]]:
+        # First give empty gap topics their second chance, so the curiosity questions
+        # below can hang under the topic node instead of floating on their own
+        try:
+            self.retry_failed_gaps(query, reply, turn_id=turn_id)
+        except Exception as e:
+            logger.warning(f"CognitiveMemory: retry_failed_gaps failed: {e}")
         if self.curiosity is None:
             return []
         try:
@@ -470,8 +703,20 @@ class CognitiveMemory:
         except Exception as e:
             logger.warning(f"CognitiveMemory: curiosity generation failed: {e}")
             items = []
-        try:
-            self.attach_orphans(turn_id=turn_id)
-        except Exception as e:
-            logger.debug(f"CognitiveMemory: attach_orphans failed: {e}")
+        self.connect(turn_id=turn_id)             # questions under topics, topics under Peter
         return items
+
+
+_URL = re.compile(r"https?://[^\s<>()\[\]\"']+")
+
+
+def cited_urls(text: str, limit: int = 6) -> List[str]:
+    """Distinct http(s) URLs in a reply, in order (markdown links and bare URLs)."""
+    out: List[str] = []
+    for u in _URL.findall(text or ""):
+        u = u.rstrip(".,;:!?*_`'")
+        if u not in out:
+            out.append(u)
+        if len(out) >= limit:
+            break
+    return out

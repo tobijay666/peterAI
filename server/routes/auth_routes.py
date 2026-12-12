@@ -1,57 +1,55 @@
 """
-Authentication endpoints.
+Authentication endpoints (AUTH_MODE=jwt).
 
-POST /api/auth/login
-    Accepts {email, password} and returns {access_token}.
+POST /api/auth/signup   {name, email, password} -> {access_token}   create an account
+POST /api/auth/login    {email, password}       -> {access_token}   sign in
+GET  /api/auth/config                           -> {signup}         is sign-up open?
 
-    In jwt mode this validates credentials against a tiny in-memory user
-    store driven by environment variables — suitable for a small group of
-    known users.  Replace this function with a real DB lookup when needed.
-
-    In supabase mode the frontend should call Supabase directly; this
-    endpoint is then unused.
+Accounts live in data/accounts.db (server/accounts.py); nobody is configured in .env.
+In supabase mode the frontend talks to Supabase directly and these endpoints are unused.
 """
 
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
-import os
-from typing import Optional
+import threading
+import time
+from typing import Dict, List
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel
 
+from server import accounts
 from server.auth import AUTH_MODE, create_access_token
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
 # ---------------------------------------------------------------------------
-# Simple in-process user store (jwt mode)
+# Simple brute-force brake: at most 10 failed sign-ins per email or address per 10 minutes
 # ---------------------------------------------------------------------------
-# Users are defined as a JSON string in the environment variable PETER_USERS:
-#   [{"id": "u1", "email": "user@example.com", "password_hash": "<sha256hex>", "name": "Alice"}]
-#
-# Generate a hash:  python3 -c "import hashlib; print(hashlib.sha256(b'mypassword').hexdigest())"
 
-def _load_users() -> list:
-    raw = os.getenv("PETER_USERS", "[]")
-    try:
-        return json.loads(raw)
-    except Exception:
-        return []
+_FAIL_WINDOW = 600.0
+_FAIL_MAX = 10
+_failures: Dict[str, List[float]] = {}
+_fail_lock = threading.Lock()
 
 
-def _find_user(email: str, password: str) -> Optional[dict]:
-    password_hash = hashlib.sha256(password.encode()).hexdigest()
-    for u in _load_users():
-        if u.get("email", "").lower() == email.lower():
-            stored = u.get("password_hash", "")
-            if hmac.compare_digest(stored, password_hash):
-                return u
-    return None
+def _too_many(keys: List[str]) -> bool:
+    now = time.monotonic()
+    with _fail_lock:
+        for k in keys:
+            recent = [t for t in _failures.get(k, []) if now - t < _FAIL_WINDOW]
+            _failures[k] = recent
+            if len(recent) >= _FAIL_MAX:
+                return True
+    return False
+
+
+def _note_failure(keys: List[str]) -> None:
+    now = time.monotonic()
+    with _fail_lock:
+        for k in keys:
+            _failures.setdefault(k, []).append(now)
 
 
 # ---------------------------------------------------------------------------
@@ -63,31 +61,59 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class SignupRequest(BaseModel):
+    email:    str
+    password: str
+    name:     str = ""
+
+
 class LoginResponse(BaseModel):
     access_token: str
     token_type:   str = "bearer"
 
 
-# ---------------------------------------------------------------------------
-# Routes
-# ---------------------------------------------------------------------------
-
-@router.post("/login", response_model=LoginResponse)
-async def login(body: LoginRequest) -> LoginResponse:
+def _require_jwt_mode() -> None:
     if AUTH_MODE == "supabase":
         raise HTTPException(
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
             detail="Use Supabase Auth directly in supabase mode.",
         )
 
-    user = _find_user(body.email, body.password)
-    if not user:
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+
+@router.get("/config")
+def auth_config() -> Dict[str, bool]:
+    return {"signup": AUTH_MODE != "supabase" and accounts.signup_allowed()}
+
+
+@router.post("/signup", response_model=LoginResponse, status_code=status.HTTP_201_CREATED)
+def signup(body: SignupRequest) -> LoginResponse:
+    _require_jwt_mode()
+    try:
+        acct = accounts.create_account(body.email, body.password, body.name)
+    except accounts.AccountError as e:
+        code = status.HTTP_409_CONFLICT if "already exists" in str(e) else status.HTTP_400_BAD_REQUEST
+        if "closed" in str(e):
+            code = status.HTTP_403_FORBIDDEN
+        raise HTTPException(status_code=code, detail=str(e))
+    return LoginResponse(access_token=create_access_token(user_id=acct["id"], display_name=acct["name"]))
+
+
+@router.post("/login", response_model=LoginResponse)
+def login(body: LoginRequest, request: Request) -> LoginResponse:
+    _require_jwt_mode()
+    keys = ["email:" + body.email.strip().lower(), "ip:" + (request.client.host if request.client else "?")]
+    if _too_many(keys):
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                            detail="Too many failed sign-ins. Wait a few minutes and try again.")
+    acct = accounts.authenticate(body.email, body.password)
+    if not acct:
+        _note_failure(keys)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password.",
         )
-    token = create_access_token(
-        user_id=user["id"],
-        display_name=user.get("name", "User"),
-    )
-    return LoginResponse(access_token=token)
+    return LoginResponse(access_token=create_access_token(user_id=acct["id"], display_name=acct["name"]))

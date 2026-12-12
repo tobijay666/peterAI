@@ -32,6 +32,11 @@ import { Labels } from './labels';
 import { RecordsLayer } from './records';
 import type { GraphEdge, GraphSnapshot, NodeStyle, VectorLink } from './types';
 import { SELF_ID } from './types';
+import { mount2d } from './fallback2d';
+import { app, type MindController } from '../lib/app';
+import { prefs, motionReduced, onPrefs } from '../lib/config';
+import { h as el } from '../ui/dom';
+import { icon } from '../ui/icons';
 
 const AWAKE_BG = new THREE.Color(0x060610);
 const SLEEP_BG = new THREE.Color(0x040a24);
@@ -45,33 +50,54 @@ const AGENT_HEX: Record<string, number> = {
 
 type MindState = 'awake' | 'thinking' | 'researching' | 'sleeping';
 
+function webglAvailable(): boolean {
+  try {
+    const c = document.createElement('canvas');
+    return Boolean(c.getContext('webgl2') || c.getContext('webgl'));
+  } catch { return false; }
+}
+
 export async function mount(root: HTMLElement, socket: PeterSocket): Promise<void> {
+  const quality = prefs().mindQuality;
+  if (quality === '2d' || !webglAvailable()) {
+    const why = quality === '2d' ? '2D view (Settings › Mind view)' : 'WebGL is unavailable here, so the mind is shown in 2D';
+    app.registerMind(mount2d(root, socket, why));
+    return;
+  }
+  try {
+    await mount3d(root, socket, quality);
+  } catch (err) {
+    console.error('[Mind] 3-D view failed, falling back to 2D', err);
+    root.textContent = '';
+    app.registerMind(mount2d(root, socket, 'The 3-D view could not start, so the mind is shown in 2D'));
+  }
+}
+
+async function mount3d(root: HTMLElement, socket: PeterSocket, quality: string): Promise<void> {
   root.classList.add('mind-root');
-  root.innerHTML = '';
+  root.replaceChildren();
+  const ac = new AbortController();          // every window/document listener; aborted on dispose
+  const { signal } = ac;
 
   // ── HUD ──────────────────────────────────────────────────── //
-  const hud = document.createElement('div');
-  hud.className = 'mind-hud';
-  hud.innerHTML = `
-    <div class="mind-hud-left">
-      <span class="mind-hud-title">Mind</span>
-      <span class="mind-state" data-state="awake">awake</span>
-      <span class="mind-hud-stats"></span>
-    </div>
-    <div class="mind-hud-right">
-      <button class="mind-btn" data-act="home" title="Reset view">⌂</button>
-      <button class="mind-btn" data-act="sleep" title="Run a sleep cycle now">Sleep now</button>
-    </div>`;
+  const stateEl = el('span', { class: 'mind-state', 'data-state': 'awake', role: 'status' }, 'awake');
+  const statsEl = el('span', { class: 'mind-hud-stats' });
+  const replayChip = el('span', { class: 'mind-replay-chip', hidden: true });
+  const hudLeft = el('div', { class: 'mind-hud-left' }, stateEl, statsEl, replayChip);
+  const hudRight = el('div', { class: 'mind-hud-right' });
+  const hud = el('div', { class: 'mind-hud' }, hudLeft, hudRight);
+  const hbtn = (act: string, ic: string, label: string, text?: string) => el('button', { class: text ? 'mind-btn' : 'mind-btn mind-ibtn', type: 'button',
+    'data-act': act, title: label, 'aria-label': label }, icon(ic, 15), text ? el('span', { class: 'mind-btn-text' }, text) : null);
+  hudRight.append(hbtn('filters', 'filter', 'Filters'), hbtn('history', 'clock', 'Growth time-lapse'),
+    hbtn('home', 'target', 'Reset view'), hbtn('sleep', 'moon', 'Run a sleep cycle now', 'Sleep now'));
   root.appendChild(hud);
-  const stateEl = hud.querySelector<HTMLElement>('.mind-state')!;
-  const statsEl = hud.querySelector<HTMLElement>('.mind-hud-stats')!;
   const warnEl = document.createElement('span');
   warnEl.className = 'mind-state';
   warnEl.dataset['state'] = 'warning';
   warnEl.title = 'The embedding model failed to load: vectors are random hashes, similarity is meaningless.';
   warnEl.textContent = 'embeddings degraded';
   warnEl.style.display = 'none';
-  hud.querySelector('.mind-hud-left')!.appendChild(warnEl);
+  hudLeft.appendChild(warnEl);
 
   const toast = document.createElement('div');
   toast.className = 'mind-toast';
@@ -80,17 +106,40 @@ export async function mount(root: HTMLElement, socket: PeterSocket): Promise<voi
   hint.className = 'mind-hint';
   hint.textContent = 'No knowledge yet — ask Peter about something and watch it grow.';
   root.appendChild(hint);
-  const legend = document.createElement('div');
-  legend.className = 'mind-legend';
-  legend.innerHTML = `
-    <span><i class="lg lg-entity"></i>topic</span><span><i class="lg lg-abstraction"></i>abstraction</span>
-    <span><i class="lg lg-curiosity"></i>curiosity</span><span class="dim">bright = often recalled · faint = fading</span>
-    <span class="dim">lines: stored edges, brighter = more similar · dashed = similar meaning · dim node = no knowledge yet</span>`;
+  const lg = (cls: string, text: string) => el('span', null, el('i', { class: `lg ${cls}` }), text);
+  const legend = el('div', { class: 'mind-legend' }, lg('lg-core', 'Peter'), lg('lg-entity', 'Topic'),
+    lg('lg-abstraction', 'Cluster'), lg('lg-curiosity', 'Curiosity'), lg('lg-trace', 'Recall path'),
+    el('span', { class: 'dim' }, 'bright = often used · faint = fading · dashed = similar meaning'));
   root.appendChild(legend);
+
+  // ── filters ──────────────────────────────────────────────── //
+  const KINDS: Array<[string, string, string]> = [['entity', 'Topics', 'lg-entity'], ['abstraction', 'Clusters', 'lg-abstraction'],
+    ['curiosity', 'Curiosity questions', 'lg-curiosity'], ['skill', 'Skills', 'lg-skill']];
+  const filters = el('div', { class: 'mind-filters', role: 'group', 'aria-label': 'Show in the mind', hidden: true },
+    el('div', { class: 'mind-filters-title' }, 'Show'));
+  for (const [kind, label, cls] of KINDS) {
+    const cb = el('input', { type: 'checkbox', checked: true }) as HTMLInputElement;
+    cb.addEventListener('change', () => { layer.setKindVisible(kind, cb.checked); updateStats(); });
+    filters.appendChild(el('label', { class: 'mind-filter' }, cb, el('i', { class: `lg ${cls}` }), label));
+  }
+  root.appendChild(filters);
+
+  // ── growth time-lapse bar ────────────────────────────────── //
+  const tlPlay = el('button', { class: 'mind-btn mind-ibtn', type: 'button', 'aria-label': 'Pause time-lapse' }, icon('pause', 15));
+  const tlFill = el('div', { class: 'mind-tl-fill' });
+  const tlLabel = el('span', { class: 'mind-tl-label' }, 'Loading history…');
+  const tlClose = el('button', { class: 'mind-btn mind-ibtn', type: 'button', 'aria-label': 'Close time-lapse' }, icon('x', 15));
+  const tlBar = el('div', { class: 'mind-timelapse', hidden: true, role: 'region', 'aria-label': 'Growth time-lapse' },
+    tlPlay, el('div', { class: 'mind-tl-text' }, el('b', null, 'Growth time-lapse'), tlLabel),
+    el('div', { class: 'mind-tl-track', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100' }, tlFill), tlClose);
+  root.appendChild(tlBar);
 
   // ── renderer / scene ─────────────────────────────────────── //
   const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  const maxRatio = quality === 'low' ? 1 : quality === 'high' ? Math.min(window.devicePixelRatio, 2) : Math.min(window.devicePixelRatio, 1.5);
+  renderer.setPixelRatio(maxRatio);
+  // bloom is the expensive pass: off for low quality and reduced motion
+  let bloomOn = quality !== 'low' && !motionReduced();
   renderer.setSize(1, 1);
   renderer.toneMapping = THREE.NoToneMapping;
   renderer.domElement.className = 'mind-canvas';
@@ -267,6 +316,8 @@ export async function mount(root: HTMLElement, socket: PeterSocket): Promise<voi
       viaEdge.add(b);
       hops.push([a, b]);
     }
+    const activation = (ev['activation'] as Record<string, number> | undefined) ?? {};
+    const level = (id: string, fallback: number) => Math.max(0.25, Math.min(1, activation[id] ?? fallback));
     const matched = path.filter(id => !viaEdge.has(id) && layer.getPos(id));
     const origin = new THREE.Vector3(0, 0, 0);
     let first = 0;
@@ -277,7 +328,7 @@ export async function mount(root: HTMLElement, socket: PeterSocket): Promise<voi
     window.setTimeout(() => {
       for (const [a, b] of hops) {
         const pa = layer.getPos(a), pb = layer.getPos(b);
-        if (pa && pb) { effects.pulse([pa, pb], 0xc9b3ff, 420); layer.flash(b, 0.7); }
+        if (pa && pb) { effects.pulse([pa, pb], 0xc9b3ff, 420); layer.flash(b, level(b, 0.7)); }
       }
     }, first);
     // record-level vector links recall followed: a teal pulse from the hit's topic into the
@@ -387,6 +438,31 @@ export async function mount(root: HTMLElement, socket: PeterSocket): Promise<voi
         if (state === 'researching') setState('awake');
         return 300;
       }
+      case 'fact_stored': {
+        // the topic fills fact by fact: a teal spark from Peter into the node
+        const id = ev['node_id'] as string;
+        const p = layer.getPos(id);
+        if (p) { effects.pulse([new THREE.Vector3(0, 0, 0), p], 0x5fe3c0, 260); layer.flash(id, 0.8); }
+        say(`Storing fact ${String(ev['n'] ?? '')} about "${String(ev['topic'] ?? '')}"`, 1200);
+        if (inspector.nodeId === id) inspector.refresh();
+        return 140;
+      }
+      case 'edges_reinforced': {
+        // edges that carried useful activation get stronger: a gold pulse along each
+        for (const eid of (ev['edges'] as string[] | undefined) ?? []) {
+          const e = layer.edge(eid);
+          if (!e) continue;
+          const pa = e.src === SELF_ID ? new THREE.Vector3(0, 0, 0) : layer.getPos(e.src);
+          const pb = e.dst === SELF_ID ? new THREE.Vector3(0, 0, 0) : layer.getPos(e.dst);
+          if (pa && pb) effects.pulse([pa, pb], 0xffd966, 300);
+        }
+        return 200;
+      }
+      case 'thinking': {
+        if (state === 'awake') setState('thinking');
+        flashCore(0x9ab8ff, 0.35);
+        return 0;
+      }
       case 'edge_drawn': {
         const e: GraphEdge = { id: ev['edge_id'] as string, src: ev['src'] as string, dst: ev['dst'] as string,
           relation: ev['relation'] as string,
@@ -398,7 +474,9 @@ export async function mount(root: HTMLElement, socket: PeterSocket): Promise<voi
         return 260;
       }
       case 'curiosity_added': {
-        const id = (ev['node_id'] as string) ?? `cur_${ev['id']}`;
+        // A question about nothing Peter knows yet is queued without a node: nothing to draw
+        if (!ev['node_id']) return 0;
+        const id = ev['node_id'] as string;
         const topic = ev['topic_node_id'] as string | null;
         const pos = nearPos(topic, 2.2);
         layer.upsertNode({ id, kind: 'curiosity', label: String(ev['question'] ?? ''), style: CURIOSITY_STYLE,
@@ -475,7 +553,14 @@ export async function mount(root: HTMLElement, socket: PeterSocket): Promise<voi
   }
 
   const player = new EventPlayer(handle);
-  socket.onEvent(ev => player.push(ev));
+  let replaying = false;      // the growth time-lapse owns the scene; live events wait for the snapshot refresh
+  let ghosting = false;       // a turn replay is showing: live events wait until it ends
+  const liveBacklog: MindEvent[] = [];
+  const offEvents = socket.onEvent(ev => {
+    if (replaying) return;
+    if (ghosting) { if (liveBacklog.length < 500) liveBacklog.push(ev); return; }
+    player.push(ev);
+  });
 
   // ── interaction ──────────────────────────────────────────── //
   const raycaster = new THREE.Raycaster();
@@ -519,10 +604,120 @@ export async function mount(root: HTMLElement, socket: PeterSocket): Promise<voi
     if (n?.collection) void openRecords(n.id, n.collection);
   });
   window.addEventListener('keydown', e => {
-    if (e.key !== 'Escape') return;
+    if (e.key !== 'Escape' || !active) return;
     if (records.active) { closeRecords(); rig.goHome(); } else inspector.hide();
-  });
+  }, { signal });
   hud.querySelector('[data-act="home"]')!.addEventListener('click', () => { closeRecords(); rig.goHome(); });
+  hud.querySelector('[data-act="filters"]')!.addEventListener('click', () => { filters.hidden = !filters.hidden; });
+  hud.querySelector('[data-act="history"]')!.addEventListener('click', () => void runTimelapse());
+  tlClose.addEventListener('click', () => stopTimelapse(true));
+  tlPlay.addEventListener('click', () => {
+    tlPaused = !tlPaused;
+    tlPlay.replaceChildren(icon(tlPaused ? 'play' : 'pause', 15));
+    tlPlay.setAttribute('aria-label', tlPaused ? 'Play time-lapse' : 'Pause time-lapse');
+  });
+
+  // ── growth time-lapse: replay structural history onto an empty mind ── //
+  const STRUCTURAL = new Set(['node_spawned', 'edge_drawn', 'curiosity_added', 'research_done', 'nodes_merged',
+    'node_pruned', 'node_fading', 'sleep_start', 'sleep_end']);
+  let tlRun = 0;
+  let tlPaused = false;
+  async function runTimelapse(): Promise<void> {
+    const run = ++tlRun;
+    tlPaused = false;
+    tlPlay.replaceChildren(icon('pause', 15));
+    tlBar.hidden = false; tlFill.style.width = '0%'; tlLabel.textContent = 'Loading history…';
+    let events: MindEvent[] = [];
+    try {
+      // filtered server-side, so the last 5000 STRUCTURAL events come back (not 5000 of anything)
+      const res = await apiFetch(`/api/mind/replay?last_n=5000&types=${[...STRUCTURAL].join(',')}`);
+      const body = await res.json();
+      events = ((body.events ?? []) as MindEvent[]).filter(e => STRUCTURAL.has(e.type));
+    } catch { /* handled below */ }
+    if (run !== tlRun) return;
+    if (!events.length) { tlLabel.textContent = 'No history recorded yet'; return; }
+    player.stop();
+    closeRecords(); inspector.hide();
+    layer.clearAll(); updateStats();
+    replaying = true;
+    const t0 = Number(events[0].ts ?? 0), t1 = Number(events[events.length - 1].ts ?? t0);
+    const fmt = (ts: number) => new Date(ts * 1000).toLocaleDateString([], { month: 'short', day: 'numeric' });
+    for (let i = 0; i < events.length; i++) {
+      while (tlPaused && run === tlRun) await new Promise(r => setTimeout(r, 120));
+      if (run !== tlRun) return;
+      const ev = events[i];
+      const ms = Math.min(60, Number(handle(ev) ?? 0) * 0.12);
+      tlFill.style.width = `${((i + 1) / events.length) * 100}%`;
+      tlLabel.textContent = `${fmt(t0)} → ${fmt(Number(ev.ts ?? t1))}`;
+      if (ms > 0) await new Promise(r => setTimeout(r, ms));
+      else if (i % 8 === 0) await new Promise(r => setTimeout(r, 16));
+    }
+    tlLabel.textContent = `${fmt(t0)} → ${fmt(t1)} · done`;
+    stopTimelapse(false);
+  }
+  function stopTimelapse(hide: boolean): void {
+    tlRun++;
+    replaying = false;
+    player.resume();
+    if (hide) tlBar.hidden = true;
+    firstFit = true;
+    void fetchSnapshot();
+  }
+
+  // ── replay one chat turn ("Show how Peter thought") ── //
+  // A "ghost" replay: it only pulses and flashes nodes that exist now. It never
+  // creates nodes, never changes styles and never changes the live state chip,
+  // and live events wait until it has finished.
+  function ghost(ev: MindEvent): number {
+    switch (ev.type) {
+      case 'traverse': return onTraverse(ev);
+      case 'node_touched': {
+        const id = ev['node_id'] as string;
+        const p = layer.getPos(id);
+        if (p) { effects.ripple(p, rig.camera); layer.flash(id, 0.8); }
+        return 120;
+      }
+      case 'gap_detected': say(`Then: a knowledge gap on "${String(ev['term'] ?? '')}"`, 1800); return 300;
+      case 'research_step': flashCore(0xff9f7c, 0.6); return 120;
+      case 'research_done': {
+        const id = ev['node_id'] as string | null;
+        if (id && layer.getPos(id)) layer.flash(id, 1);
+        return 200;
+      }
+      case 'context_injected': flashCore(0x00ff88, 0.5); return 120;
+      default: return 0;
+    }
+  }
+  let replayRun = 0;
+  async function replayTurn(turnId: string): Promise<boolean> {
+    let events: MindEvent[] = [];
+    try {
+      const res = await apiFetch(`/api/mind/turn/${encodeURIComponent(turnId)}`);
+      if (res.ok) events = ((await res.json()).events ?? []) as MindEvent[];
+    } catch { return false; }
+    const useful = events.filter(e => ['traverse', 'node_touched', 'gap_detected', 'research_step',
+      'research_done', 'context_injected'].includes(e.type));
+    if (!useful.length) return false;
+    const run = ++replayRun;
+    ghosting = true;
+    replayChip.hidden = false;
+    replayChip.textContent = 'Replaying this answer';
+    try {
+      for (const ev of useful) {
+        if (run !== replayRun || disposed) return true;
+        const ms = ghost(ev);
+        await new Promise(r => window.setTimeout(r, Math.max(150, ms)));
+      }
+      await new Promise(r => window.setTimeout(r, 600));
+    } finally {
+      if (run === replayRun) {
+        ghosting = false;
+        replayChip.hidden = true;
+        for (const ev of liveBacklog.splice(0)) player.push(ev);
+      }
+    }
+    return true;
+  }
   hud.querySelector('[data-act="sleep"]')!.addEventListener('click', async () => {
     const res = await apiFetch('/api/mind/sleep', { method: 'POST', body: JSON.stringify({ mode: 'active' }) });
     const body = await res.json().catch(() => ({}));
@@ -539,21 +734,48 @@ export async function mount(root: HTMLElement, socket: PeterSocket): Promise<voi
     bloom.setSize(w, h);
     rig.resize(w, h);
   }
-  new ResizeObserver(onResize).observe(root);
+  const ro = new ResizeObserver(onResize);
+  ro.observe(root);
   requestAnimationFrame(onResize);
 
   const clock = new THREE.Clock();
   let t = 0;
+  let active = true;            // false while the mind panel is off screen
+  let fpsAcc = 0, fpsFrames = 0, slowSeconds = 0, degraded = false;
+  function adapt(rawDt: number): void {
+    if (quality !== 'adaptive' || degraded) return;
+    fpsAcc += rawDt; fpsFrames++;
+    if (fpsAcc < 1) return;
+    const fps = fpsFrames / fpsAcc;
+    fpsAcc = 0; fpsFrames = 0;
+    slowSeconds = fps < 45 ? slowSeconds + 1 : 0;
+    if (slowSeconds >= 3) {                 // 3 slow seconds in a row: drop to the cheap path for good
+      degraded = true;
+      bloomOn = false;
+      renderer.setPixelRatio(1);
+      onResize();
+      console.info(`[Mind] adaptive quality: ${fps.toFixed(0)} fps, bloom off, pixel ratio 1`);
+    }
+  }
+  // in-app "Reduce motion" (or the OS setting): no idle core pulse, no spin
+  let still = motionReduced();
+  const offPrefs = onPrefs(() => { still = motionReduced(); });
+  let disposed = false;
+  let rafId = 0;
   function frame(): void {
-    requestAnimationFrame(frame);
-    const dt = Math.min(0.05, clock.getDelta());
+    if (disposed) return;
+    rafId = requestAnimationFrame(frame);
+    const rawDt = clock.getDelta();
+    if (!active || document.hidden) return;     // paused: nothing on screen to draw
+    adapt(rawDt);
+    const dt = Math.min(0.05, rawDt);
     t += dt;
     bg.lerp(bgTarget, 1 - Math.exp(-dt * 2));
     (scene.fog as THREE.FogExp2).color.copy(bg);
-    core.scale.setScalar(1 + 0.05 * Math.sin(t * 1.7) + coreFlash * 0.3);
+    core.scale.setScalar(1 + (still ? 0 : 0.05 * Math.sin(t * 1.7)) + coreFlash * 0.3);
     coreMat.color.copy(coreBase).lerp(coreFlashColor, coreFlash);
     coreFlash = Math.max(0, coreFlash - dt * 1.5);
-    if (state === 'thinking' || state === 'researching') core.rotation.y += dt * 2;
+    if (!still && (state === 'thinking' || state === 'researching')) core.rotation.y += dt * 2;
     layer.update(dt);
     updateCoreLinks();
     effects.update(dt);
@@ -561,11 +783,14 @@ export async function mount(root: HTMLElement, socket: PeterSocket): Promise<voi
     labels.update(layer, rig.camera, w, h);
     coreProj.set(0, 0, 0).project(rig.camera);
     coreLabel.style.transform = `translate(${((coreProj.x + 1) / 2) * w}px, ${((1 - coreProj.y) / 2) * h + 14}px) translate(-50%, 0)`;
-    composer.render();
+    if (bloomOn) composer.render(); else renderer.render(scene, rig.camera);
   }
-  // Debug / automation hook (used by the headless UI check); read-only in practice.
-  (window as unknown as { __peterMind?: unknown }).__peterMind = {
+  // Automation hook for the headless UI check: dev builds, or ?mindDebug in the URL only.
+  const debugHook = import.meta.env.DEV || new URLSearchParams(window.location.search).has('mindDebug');
+  if (debugHook) (window as unknown as { __peterMind?: unknown }).__peterMind = {
     layer, rig, player,
+    replayTurn: (id: string) => replayTurn(id),
+    state: () => state,
     screenPos(id: string): [number, number] | null {
       const p = layer.getPos(id);
       if (!p) return null;
@@ -574,6 +799,47 @@ export async function mount(root: HTMLElement, socket: PeterSocket): Promise<voi
       return [r.left + ((v.x + 1) / 2) * r.width, r.top + ((1 - v.y) / 2) * r.height];
     },
   };
+
+  // ── controller for the rest of the app ─────────────────── //
+  const findNode = (q: string) => {
+    const t = q.trim().toLowerCase();
+    const all = layer.allNodes().filter(n => layer.isVisible(n.id));
+    return all.find(n => n.id === q) ?? all.find(n => n.label.toLowerCase() === t)
+      ?? all.find(n => n.label.toLowerCase().startsWith(t)) ?? all.find(n => n.label.toLowerCase().includes(t)) ?? null;
+  };
+  const controller: MindController = {
+    mode: '3d',
+    focus(target: string) {
+      const n = findNode(target);
+      if (!n) return null;
+      const p = layer.getPos(n.id);
+      if (p) { closeRecords(); rig.focus(p, 12, 600); labels.focused = n.id; layer.flash(n.id, 1); void inspector.show(n.id); }
+      return n.id;
+    },
+    replayTurn,
+    highlight(ids: string[]) { for (const id of ids) layer.flash(id, 0.8); },
+    home() { closeRecords(); rig.goHome(); },
+    setActive(a: boolean) { active = a; if (a) { clock.getDelta(); requestAnimationFrame(onResize); } },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      tlRun++; replayRun++;
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(relayoutTimer); window.clearTimeout(toastTimer); window.clearTimeout(clickTimer);
+      ac.abort();
+      ro.disconnect();
+      offEvents();
+      offPrefs();
+      player.stop();
+      try { rig.controls.dispose(); } catch { /* ignore */ }
+      try { composer.dispose(); } catch { /* ignore */ }
+      renderer.dispose();
+      renderer.forceContextLoss();
+      if (debugHook) delete (window as unknown as { __peterMind?: unknown }).__peterMind;
+      root.replaceChildren();
+    },
+  };
+  app.registerMind(controller);
 
   frame();
   await fetchSnapshot();

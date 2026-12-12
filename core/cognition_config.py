@@ -24,12 +24,13 @@ DEFAULTS: Dict[str, Any] = {
                  "llm_max_tokens": 700, "link_category": True},
     "recall": {"top_k": 6, "neighbour_weight": 0.6, "max_neighbours": 3,
                "record_fallback_min": 0.45, "record_fallback_max_collections": 64,
-               "tree_walk_min": 0.4},
+               "tree_walk_min": 0.4, "max_hops": 2, "hop_decay": 0.7, "min_activation": 0.15,
+               "max_spread": 8, "reinforce": True, "reinforce_half_life_days": 30},
     "vectors": {"similar_add_min": 0.6, "similar_remove_below": 0.45, "similar_k": 3,
                 "record_links_k": 3, "record_link_min": 0.30, "follow_weight": 0.5, "max_follow": 6},
     "sufficiency": {"min_score": 0.30, "min_records": 2, "use_llm_judge": True},
     "research": {
-        "enabled": True, "max_queries": 3, "max_pages": 4, "max_seconds": 25,
+        "enabled": True, "max_queries": 3, "max_pages": 4, "max_seconds": 45, "fetch_timeout": 8, "search_share": 0.4,
         "max_claims_per_page": 12, "min_claim_chars": 25,
         "min_result_relevance": 0.5, "min_page_relevance": 0.5,
         "corroboration_similarity": 0.90, "async_in_chat": True,
@@ -37,9 +38,10 @@ DEFAULTS: Dict[str, Any] = {
     "curiosity": {
         "per_turn": 4, "dedupe_similarity": 0.85,
         "weights": {"usage": 0.4, "novelty": 0.3, "gap": 0.2, "recency": 0.1},
-        "max_pending": 200,
+        "max_pending": 60, "expire_days": 30,
     },
     "fill": {"thin_records": 3, "member_records": 3, "max_hub_records": 40, "max_per_cycle": 3,
+             "retry_days": 7, "max_attempts": 3,
              "research_in_chat": False},
     "sleep": {
         "idle_minutes": 20, "min_hours_between": 6, "max_new_collections": 5,

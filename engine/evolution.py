@@ -25,9 +25,10 @@ from typing import Any, Dict, List, Optional
 from core.clock import Clock, SystemClock
 from core.events import emit, event_bus
 from core.logger import logger
+from core.paths import data_path
 
-JOURNAL_PATH = Path("data/evolution/journal.jsonl")
-EVOLUTION_MODE_ENV = os.environ.get("EVOLUTION_MODE", "shadow")
+JOURNAL_PATH = data_path("evolution", "journal.jsonl")
+EVOLUTION_MODE_ENV = os.environ.get("EVOLUTION_MODE", "active")
 
 
 class EvolutionCoordinator:
@@ -79,20 +80,22 @@ class EvolutionCoordinator:
         self._thread: Optional[threading.Thread] = None
         JOURNAL_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-        # Subscribe to task completion events for outcome tracking
-        event_bus.subscribe("task.compiled", self._on_task_compiled)
+        # Subscribed only while the background loop runs (start/stop): a coordinator is built
+        # for every sleep cycle, and subscribing here leaked one handler per cycle.
 
     def start(self) -> None:
         """Start the background cycle thread."""
         if self._running:
             return
         self._running = True
+        event_bus.subscribe("task.compiled", self._on_task_compiled)
         self._thread = threading.Thread(target=self._loop, daemon=True, name="EvolutionThread")
         self._thread.start()
         logger.info(f"EvolutionCoordinator started (mode={self.mode})")
 
     def stop(self) -> None:
         self._running = False
+        event_bus.unsubscribe("task.compiled", self._on_task_compiled)
 
     def run_cycle(self, reason: str = "timer") -> Dict[str, Any]:
         """Run one full evolution cycle. Returns a report dict."""
@@ -246,12 +249,48 @@ class EvolutionCoordinator:
                     logger.info(f"EvolutionCoordinator: promoted skill {sid} to active")
 
             elif status == "active" and not is_shadow:
-                if self.skill_store.evaluate_deprecation(sid, stats):
+                recent = self._recent_skill_stats(sid)
+                if self.skill_store.evaluate_deprecation(sid, recent["stats"],
+                                                         consecutive_failures=recent["consecutive_failures"],
+                                                         bad_ratings=recent["bad_ratings"]):
                     deprecated.append(sid)
                     self._journal({"step": "skill_deprecated", "skill_id": sid, "stats": stats})
                     logger.info(f"EvolutionCoordinator: deprecated skill {sid}")
 
-        return {"step": "skill_maintenance", "promoted": promoted, "deprecated": deprecated, "dry_run": is_shadow}
+        synced = None
+        if not is_shadow:
+            try:
+                synced = self.skill_store.sync_trigger_records(self.vector)
+            except Exception as e:
+                logger.error(f"EvolutionCoordinator: skill trigger sync failed: {e}")
+        return {"step": "skill_maintenance", "promoted": promoted, "deprecated": deprecated,
+                "triggers": synced, "dry_run": is_shadow}
+
+    def _recent_skill_stats(self, skill_id: str) -> Dict[str, Any]:
+        """A skill is retired on how it has done lately: success rate over its last
+        ``deprecate_window`` uses, failures in a row, and bad ratings. (The all-time view
+        mixed a capped use count with all-time successes, and the failure and rating
+        counts were always passed as 0, so an active skill could never be retired.)"""
+        window = int(getattr(self.skill_store, "_cfg", {}).get("deprecate_window", 5))
+        out = {"stats": {"uses": 0, "successes": 0}, "consecutive_failures": 0, "bad_ratings": 0}
+        try:
+            with self.ledger._conn() as conn:
+                rows = conn.execute(
+                    "SELECT o.status, COALESCE(f.rating, 0) AS rating FROM outcomes o "
+                    "LEFT JOIN feedback f ON f.task_id = o.task_id "
+                    "WHERE o.level = 'task' AND o.skill_id = ? ORDER BY o.created_at DESC, o.rowid DESC LIMIT ?;",
+                    (skill_id, window)).fetchall()
+        except Exception as e:
+            logger.warning(f"EvolutionCoordinator: recent stats for skill {skill_id} failed: {e}")
+            return out
+        ok = [r["status"] == "success" and float(r["rating"]) >= 0 for r in rows]
+        out["stats"] = {"uses": len(rows), "successes": sum(ok)}
+        for good in ok:                       # newest first
+            if good:
+                break
+            out["consecutive_failures"] += 1
+        out["bad_ratings"] = sum(1 for r in rows if float(r["rating"]) < 0)
+        return out
 
     def _on_task_compiled(self, topic: str, payload: Dict[str, Any]) -> None:
         """Handle task.compiled events for real-time updates."""

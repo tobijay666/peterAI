@@ -1,5 +1,13 @@
 """Pytest fixtures for unit and integration testing."""
 
+# Must run before any Peter module is imported: module-level paths (journal, snapshots,
+# caches, events) are resolved from PETER_DATA_DIR at import time. Tests must never write
+# into the repo's data/ folder or a real user's memory.
+import os as _os
+import tempfile as _tempfile
+
+_os.environ.setdefault("PETER_DATA_DIR", _tempfile.mkdtemp(prefix="peter-test-data-"))
+
 import sys
 import tempfile
 import pytest
@@ -52,7 +60,9 @@ def guardrails(temp_dir):
 @pytest.fixture
 def vector_memory(temp_dir):
     chroma_dir = temp_dir / "chroma"
-    return VectorMemory(persist_directory=str(chroma_dir))
+    vm = VectorMemory(persist_directory=str(chroma_dir))
+    yield vm
+    vm.close()  # release Chroma's file handles before the temp dir is removed (Windows)
 
 
 @pytest.fixture

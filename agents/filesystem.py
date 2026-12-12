@@ -32,7 +32,7 @@ class FileSystemAgent(BaseAgent):
             agent_id="filesystem",
             name="FileSystem",
             system_prompt=system_prompt,
-            policy=["nvidia", "groq", "openrouter", "huggingface"],
+            policy=["nvidia", "groq", "openrouter", "huggingface", "ollama"],
             tool_names=["list_directory", "read_file", "read_pdf", "write_file", "create_directory", "search_files", "memory_store"],
             max_steps=20,
             router=router,

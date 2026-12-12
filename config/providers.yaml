@@ -1,24 +1,43 @@
+# Background calls (topic spotting, sufficiency judge, curiosity questions, claim extraction,
+# subjects) send no policy of their own. They need a short JSON answer in seconds, so they use
+# this ladder, with thinking switched off on reasoning models. Agents keep their own ladders.
+routing:
+  utility_policy: ["groq", "nvidia", "ollama", "openrouter", "huggingface"]
+
 providers:
+  # Local, free, no rate limits. Skipped automatically when no Ollama server is running.
+  ollama:
+    name: "Ollama (Local)"
+    base_url: "http://localhost:11434/v1"
+    api_key_env: "OLLAMA_API_KEY"
+    priority: 5
+    timeout: 120              # seconds without a byte; a thinking 8B model on a laptop is slow
+    models:
+      - "qwen3:8b"          # best local tool-calling model for a typical laptop (~5.2 GB)
+      - "llama3.2:3b"
+      - "llama3.1:8b"
+      - "qwen2.5:7b"
+      - "mistral:7b"
+      - "phi3:mini"
+
   groq:
     name: "Groq"
     base_url: "https://api.groq.com/openai/v1"
     api_key_env: "GROQ_API_KEY"
     priority: 10
+    timeout: 15
     models:
       - "openai/gpt-oss-120b"
       - "qwen/qwen3.8-27b"
       - "openai/gpt-oss-20b"
-      - "canopylabs/orpheus-v1-english"
 
   openrouter:
     name: "OpenRouter"
     base_url: "https://openrouter.ai/api/v1"
     api_key_env: "OPENROUTER_API_KEY"
     priority: 20
+    timeout: 30
     models:
-      - "google/gemini-2.5-flash"
-      - "deepseek/deepseek-r1"
-      - "anthropic/claude-3.5-sonnet"
       - "meta-llama/llama-3.3-70b-instruct"
       - "qwen/qwen-2.5-72b-instruct"
 
@@ -27,6 +46,7 @@ providers:
     base_url: "https://integrate.api.nvidia.com/v1"
     api_key_env: "NVIDIA_API_KEY"
     priority: 30
+    timeout: 30
     models:
       - "nvidia/nemotron-3.5-lightning-30b-a3b"
       - "meta/llama-3.2-11b-vision-instruct"
@@ -41,6 +61,7 @@ providers:
     base_url: "https://api-inference.huggingface.co/v1"
     api_key_env: "HF_API_KEY"
     priority: 40
+    timeout: 45
     models:
       - "meta-llama/Llama-3.3-70B-Instruct"
       - "mistralai/Mixtral-8x7B-Instruct-v0.1"

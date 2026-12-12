@@ -6,9 +6,14 @@
  */
 import { apiFetch }     from '../api/client';
 import type { PeterSocket, MindEvent } from '../live/socket';
+import { h, clear } from '../ui/dom';
+import { nsLabel } from './memoryBrowser';
 
 // How often (ms) to re-fetch stats while the panel is open
 const POLL_INTERVAL = 30_000;
+const KIND_NAMES: Record<string, string> = {
+  episode: 'Conversations', semantic: 'Facts', claim: 'Researched facts', finding: 'Findings', skill_trigger: 'Skills', legacy_finding: 'Older notes', task: 'Tasks',
+};
 
 interface MemoryStats {
   total:      number;
@@ -17,98 +22,58 @@ interface MemoryStats {
   by_kind:    Record<string, number>;
 }
 
+/** Built with h() only (namespace names come from stored data). */
 export function mount(root: HTMLElement, socket?: PeterSocket): void {
-  root.innerHTML = `
-    <div class="growth-wrap">
-      <h3 class="panel-title">Memory growth</h3>
-
-      <div class="growth-usage-row">
-        <span class="growth-usage-label">Total memories</span>
-        <span class="growth-usage-value"><span id="growth-total">–</span> <span class="growth-usage-limit" id="growth-limit">/ –</span></span>
-      </div>
-      <div class="growth-progress-wrap">
-        <div class="growth-progress-bar" id="growth-bar" style="width:0%"></div>
-      </div>
-
-      <div class="growth-section-title">By namespace</div>
-      <div id="growth-ns" class="growth-ns-list"></div>
-
-      <div class="growth-section-title">By kind</div>
-      <div id="growth-kind" class="growth-kind-list"></div>
-    </div>
-  `;
-
-  const totalEl  = root.querySelector<HTMLElement>('#growth-total')!;
-  const limitEl  = root.querySelector<HTMLElement>('#growth-limit')!;
-  const barEl    = root.querySelector<HTMLElement>('#growth-bar')!;
-  const nsEl     = root.querySelector<HTMLElement>('#growth-ns')!;
-  const kindEl   = root.querySelector<HTMLElement>('#growth-kind')!;
+  clear(root);
+  const totalEl = h('span', null, '–');
+  const limitEl = h('span', { class: 'growth-usage-limit' }, '/ –');
+  const barEl = h('div', { class: 'growth-progress-bar' });
+  const bar = h('div', { class: 'growth-progress-wrap', role: 'progressbar', 'aria-label': 'Memory used',
+    'aria-valuemin': '0', 'aria-valuemax': '100' }, barEl);
+  const nsEl = h('div', { class: 'growth-ns-list' });
+  const kindEl = h('div', { class: 'growth-kind-list' });
+  root.appendChild(h('div', { class: 'growth-wrap' },
+    h('div', { class: 'growth-usage-row' }, h('span', { class: 'growth-usage-label' }, 'Total memories'),
+      h('span', { class: 'growth-usage-value' }, totalEl, ' ', limitEl)),
+    bar,
+    h('div', { class: 'growth-section-title' }, 'By source'), nsEl,
+    h('div', { class: 'growth-section-title' }, 'By kind'), kindEl));
 
   async function refresh(): Promise<void> {
+    if (!root.isConnected) { window.clearInterval(tid); return; }
     try {
       const res = await apiFetch('/api/memory/stats');
       if (!res.ok) return;
-      const stats = await res.json() as MemoryStats;
-      renderStats(stats);
+      renderStats(await res.json() as MemoryStats);
     } catch { /* network hiccup — ignore */ }
   }
 
   function renderStats(stats: MemoryStats): void {
     const { total, limit, namespaces, by_kind } = stats;
-
-    // Usage row
     totalEl.textContent = String(total);
     limitEl.textContent = `/ ${limit}`;
     const pct = limit > 0 ? Math.min(100, Math.round((total / limit) * 100)) : 0;
     barEl.style.width = `${pct}%`;
-    const nearLimit = total > limit * 0.9;
-    barEl.style.background = nearLimit
-      ? 'linear-gradient(90deg, #f0a050, #e05030)'
-      : 'linear-gradient(90deg, var(--accent), var(--accent-2))';
+    bar.setAttribute('aria-valuenow', String(pct));
+    barEl.classList.toggle('near-limit', total > limit * 0.9);
 
-    // Namespace rows
-    nsEl.innerHTML = '';
-    const sortedNs = Object.entries(namespaces).sort((a, b) => b[1] - a[1]);
+    const sortedNs = Object.entries(namespaces).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
     const nsMax = sortedNs[0]?.[1] ?? 1;
-    sortedNs.forEach(([ns, count]) => {
-      if (count === 0) return;
-      const pctNs = Math.max(4, Math.round((count / Math.max(nsMax, 1)) * 100));
-      const row = document.createElement('div');
-      row.className = 'growth-ns-row';
-      row.innerHTML = `
-        <span class="growth-ns-name">${ns}</span>
-        <div class="growth-ns-bar-wrap">
-          <div class="growth-ns-bar" style="width:${pctNs}%"></div>
-        </div>
-        <span class="growth-ns-count">${count}</span>
-      `;
-      nsEl.appendChild(row);
-    });
-
-    // Kind badges
-    kindEl.innerHTML = '';
-    const sortedKinds = Object.entries(by_kind).sort((a, b) => b[1] - a[1]);
-    sortedKinds.slice(0, 8).forEach(([kind, count]) => {
-      const span = document.createElement('span');
-      span.className   = `kind-badge kind-${kind}`;
-      span.textContent = `${kind} ×${count}`;
-      kindEl.appendChild(span);
-    });
+    nsEl.replaceChildren(...sortedNs.map(([ns, count]) => {
+      const fill = h('div', { class: 'growth-ns-bar' });
+      fill.style.width = `${Math.max(4, Math.round((count / Math.max(nsMax, 1)) * 100))}%`;
+      return h('div', { class: 'growth-ns-row' }, h('span', { class: 'growth-ns-name', title: ns }, nsLabel(ns)),
+        h('div', { class: 'growth-ns-bar-wrap' }, fill), h('span', { class: 'growth-ns-count' }, String(count)));
+    }));
+    kindEl.replaceChildren(...Object.entries(by_kind).sort((a, b) => b[1] - a[1]).slice(0, 8)
+      .map(([kind, count]) => h('span', { class: 'chip chip-sm' }, `${KIND_NAMES[kind] ?? kind} · ${count}`)));
   }
 
-  // Initial load + periodic poll
-  refresh();
-  const tid = window.setInterval(refresh, POLL_INTERVAL);
-
-  // Live event: refresh immediately on each "learned" event
+  const tid = window.setInterval(() => void refresh(), POLL_INTERVAL);
+  void refresh();
   if (socket) {
     socket.onEvent((ev: MindEvent) => {
-      if (ev.type === 'learned' || ev.type === 'store' || ev.type === 'skill_created') {
-        refresh();
-      }
+      if (ev.type === 'learned' || ev.type === 'store' || ev.type === 'skill_created') void refresh();
     });
   }
-
-  // Cleanup on panel unmount (best-effort)
-  root.addEventListener('remove', () => clearInterval(tid), { once: true });
 }

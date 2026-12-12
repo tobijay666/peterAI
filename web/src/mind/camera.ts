@@ -3,6 +3,9 @@
  */
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { motionReduced } from '../lib/config';
+
+const flyMs = (ms: number): number => (motionReduced() ? 1 : ms);
 
 interface Tween { fromPos: THREE.Vector3; toPos: THREE.Vector3; fromTarget: THREE.Vector3; toTarget: THREE.Vector3; t: number; ms: number; }
 
@@ -20,7 +23,7 @@ export class CameraRig {
     this.controls.dampingFactor = 0.08;
     this.controls.minDistance = 4;
     this.controls.maxDistance = 200;
-    this.controls.autoRotate = true;
+    this.controls.autoRotate = false;      // calm by default: movement means something is happening
     this.controls.autoRotateSpeed = 0.25;
     this.controls.addEventListener('start', () => { this.tween = null; this.controls.autoRotate = false; });
   }
@@ -31,7 +34,7 @@ export class CameraRig {
     if (dir.lengthSq() < 1e-6) dir.set(0, 0.3, 1).normalize();
     this.tween = {
       fromPos: this.camera.position.clone(), toPos: target.clone().add(dir.multiplyScalar(distance)),
-      fromTarget: this.controls.target.clone(), toTarget: target.clone(), t: 0, ms,
+      fromTarget: this.controls.target.clone(), toTarget: target.clone(), t: 0, ms: flyMs(ms),
     };
   }
 
@@ -50,7 +53,7 @@ export class CameraRig {
       const dist = Math.max(18, (maxY - minY + 8) / 2 / Math.tan(vFov / 2), (maxX - minX + 8) / 2 / Math.tan(hFov / 2));
       this.home = { pos: centre.clone().add(new THREE.Vector3(0, 0, Math.min(dist, 150))), target: centre };
     } else {
-      this.controls.autoRotate = true;
+      this.controls.autoRotate = false;
       // Peter stays the centre; fit the sphere that holds every node
       const r = Math.max(8, ...all.map(p => Math.hypot(p[0], p[1], p[2]))) + 3;
       const dist = r / Math.sin(Math.min(vFov, hFov) / 2);
@@ -68,7 +71,7 @@ export class CameraRig {
 
   goHome(ms = 900): void {
     this.tween = { fromPos: this.camera.position.clone(), toPos: this.home.pos.clone(),
-      fromTarget: this.controls.target.clone(), toTarget: this.home.target.clone(), t: 0, ms };
+      fromTarget: this.controls.target.clone(), toTarget: this.home.target.clone(), t: 0, ms: flyMs(ms) };
   }
 
   resize(w: number, h: number): void {

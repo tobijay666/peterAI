@@ -74,10 +74,16 @@ def test_v_skill_stats(temp_dir, fake_clock):
 
 
 def test_outcome_ledger_non_fatal_error(temp_dir, fake_clock):
-    # Simulate an error (e.g. read-only DB or missing table)
+    # Simulate an error (e.g. a damaged DB with its tables gone)
     db_path = str(temp_dir / "graph.db")
-    # Do NOT init GraphMemory, so tables don't exist
     ledger = OutcomeLedger(db_path, clock=fake_clock)
+    # A fresh database now gets the outcome tables (records used to be dropped silently)
+    assert ledger.record(task_id="t0", level="task", agent="p", status="success") is not None
+    import sqlite3
+    with sqlite3.connect(db_path) as c:
+        c.execute("DROP VIEW IF EXISTS v_skill_stats")
+        c.execute("DROP TABLE outcomes")
+        c.execute("DROP TABLE feedback")
     
     # Should not raise exception
     row_id = ledger.record(task_id="t1", level="task", agent="p", status="success")

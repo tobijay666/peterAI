@@ -24,11 +24,14 @@ from fastapi.staticfiles import StaticFiles
 from core.logger import logger
 from server.routes.auth_routes     import router as auth_router
 from server.routes.chat_routes     import router as chat_router
+from server.routes.config_routes   import router as config_router
+from server.routes.insights_routes import router as insights_router
 from server.routes.curiosity_routes import router as curiosity_router
 from server.routes.feedback_routes  import router as feedback_router
 from server.routes.memory_routes    import router as memory_router
 from server.routes.mind_routes     import router as mind_router
 from server.ws                     import router as ws_router
+from server.voice                  import router as voice_router
 
 
 # ---------------------------------------------------------------------------
@@ -59,11 +62,14 @@ def create_app() -> FastAPI:
     # API & WebSocket routes
     application.include_router(auth_router)
     application.include_router(chat_router)
+    application.include_router(config_router)
+    application.include_router(insights_router)
     application.include_router(curiosity_router)
     application.include_router(feedback_router)
     application.include_router(memory_router)
     application.include_router(mind_router)
     application.include_router(ws_router)
+    application.include_router(voice_router)
 
     # Start the nightly evolution scheduler
     @application.on_event("startup")
@@ -77,6 +83,11 @@ def create_app() -> FastAPI:
         from server.idle import idle_tracker
         idle_tracker.start()
         logger.info("[server] Idle sleep trigger started.")
+        from engine.proactivity import subscribe_to_events
+        subscribe_to_events()
+        logger.info("[server] Proactivity listening to mind events.")
+        from server.voice import start_stt_warmup
+        start_stt_warmup()   # loads speech recognition in the background when voice is enabled
 
     @application.on_event("shutdown")
     async def _stop_scheduler() -> None:

@@ -14,9 +14,10 @@ from core.user_context import UserContext, anonymous_context, web_context
 class TestUserContext:
     def test_anonymous_uses_legacy_paths(self):
         """The anonymous (REPL) context must resolve to the original data paths."""
+        from core.paths import data_dir
         ctx = anonymous_context()
-        assert ctx.chroma_dir   == Path("data/chroma"),          ctx.chroma_dir
-        assert ctx.graph_db_path == Path("data/peter_graph.db"), ctx.graph_db_path
+        assert ctx.chroma_dir   == data_dir() / "chroma",          ctx.chroma_dir
+        assert ctx.graph_db_path == data_dir() / "peter_graph.db", ctx.graph_db_path
 
     def test_web_users_are_scoped_under_users(self):
         ctx = web_context("user-abc", "Alice")

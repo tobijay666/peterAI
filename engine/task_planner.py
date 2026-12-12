@@ -54,7 +54,7 @@ Output ONLY valid JSON in this exact format — no explanation, no markdown fenc
       "depends_on": [1]
     }
   ],
-  "summary": "<one sentence explaining the plan to Sir Anton>"
+  "summary": "<one sentence explaining the plan to the user>"
 }
 
 Rules:
@@ -113,7 +113,7 @@ def create_plan(
         Message(role="user", content=f"Decompose this request into steps:\n\n{query}"),
     ]
 
-    plan_policy = policy or ["nvidia", "groq", "openrouter", "huggingface"]
+    plan_policy = policy or ["nvidia", "groq", "openrouter", "huggingface", "ollama"]
 
     try:
         completion = router.complete(

@@ -8,7 +8,8 @@ export default defineConfig({
 
   build: {
     outDir: 'dist',
-    sourcemap: true,
+    // maps are written for debugging but not referenced from the bundles (no 3 MB of maps fetched in production)
+    sourcemap: 'hidden',
     chunkSizeWarningLimit: 1200,
   },
 

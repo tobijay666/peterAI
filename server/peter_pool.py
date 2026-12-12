@@ -42,6 +42,10 @@ class PeterPool:
         self._pool: Dict[str, _Entry] = {}
         self._lock = threading.Lock()
         self._idle_timeout = idle_timeout_s
+        self._turn_locks: Dict[str, threading.Lock] = {}
+        # One bootstrap per user at a time: two requests arriving together for a new user
+        # used to start two Peters (two clients, schedulers and listeners on one memory).
+        self._boot_locks: Dict[str, threading.Lock] = {}
         self._reaper = threading.Thread(target=self._reap_loop, daemon=True)
         self._reaper.start()
 
@@ -62,13 +66,32 @@ class PeterPool:
                 entry.touch()
                 logger.debug(f"PeterPool: Cache hit for user '{uid}'.")
                 return entry.peter, entry.guardrails, entry.router, entry.learning
+            boot_lock = self._boot_locks.setdefault(uid, threading.Lock())
 
-        # Bootstrap outside the lock (it can take a few seconds)
+        with boot_lock:
+            with self._lock:                       # another request may have finished it meanwhile
+                entry = self._pool.get(uid)
+                if entry is not None:
+                    entry.touch()
+                    return entry.peter, entry.guardrails, entry.router, entry.learning
+            return self._bootstrap(ctx)
+
+    def _bootstrap(self, ctx: UserContext) -> Tuple[Any, Any, Any, Any]:
+        uid = ctx.user_id
+        # Bootstrap outside the pool lock (it can take a few seconds)
         logger.info(f"PeterPool: Creating Peter for user '{uid}'.")
         from peter import bootstrap_for_user  # import here to avoid circular
         peter, tts, guardrails, eviction, worker_pool, router = bootstrap_for_user(ctx)
         from server.learning import LearningService
         learning = LearningService(ctx, peter)
+        # Short-term context: the last few exchanges (from the saved history, so a restart
+        # or a new sign-in does not lose the thread of the conversation)
+        try:
+            from server.chat_store import store_for
+            chats = store_for(ctx)
+            peter.conversation_provider = lambda: chats.recent_turns(6)
+        except Exception as e:
+            logger.warning(f"PeterPool: chat history unavailable for '{uid}': {e}")
 
         entry = _Entry(
             peter=peter, tts=tts, guardrails=guardrails,
@@ -91,6 +114,24 @@ class PeterPool:
 
         return peter, guardrails, router, learning
 
+    def turn_lock(self, user_id: str) -> threading.Lock:
+        """One conversational turn at a time per user (chat and voice share it)."""
+        with self._lock:
+            lk = self._turn_locks.get(user_id)
+            if lk is None:
+                lk = self._turn_locks[user_id] = threading.Lock()
+            return lk
+
+    def peek(self, user_id: str) -> Any:
+        """The user's Peter if already bootstrapped, else None (never bootstraps)."""
+        with self._lock:
+            e = self._pool.get(user_id)
+            return e.peter if e else None
+
+    def active_user_ids(self) -> list:
+        with self._lock:
+            return list(self._pool.keys())
+
     def evict(self, user_id: str) -> None:
         """Immediately evicts and shuts down a user's Peter instance."""
         with self._lock:
@@ -105,17 +146,37 @@ class PeterPool:
     def _reap_loop(self) -> None:
         while True:
             time.sleep(60)
-            now = time.monotonic()
-            evict_ids = []
-            with self._lock:
-                for uid, entry in list(self._pool.items()):
-                    if now - entry.last_used > self._idle_timeout:
-                        evict_ids.append(uid)
-                for uid in evict_ids:
-                    del self._pool[uid]
-            for uid in evict_ids:
-                # entry already removed — just log (workers already stopped in _shutdown)
-                logger.info(f"PeterPool: Evicted idle session for user '{uid}'.")
+            try:
+                self.reap_once()
+            except Exception as e:
+                logger.warning(f"PeterPool: reaper error: {e}")
+
+    def reap_once(self, now: float | None = None) -> list:
+        """Evict idle users and prune per-user bookkeeping. Returns evicted user ids."""
+        now = time.monotonic() if now is None else now
+        evicted = []
+        with self._lock:
+            for uid, entry in list(self._pool.items()):
+                if now - entry.last_used > self._idle_timeout:
+                    evicted.append((uid, self._pool.pop(uid)))
+            # turn locks of users without a Peter that nobody holds
+            for uid in [u for u, lk in self._turn_locks.items() if u not in self._pool and not lk.locked()]:
+                self._turn_locks.pop(uid, None)
+            boot_locks = getattr(self, "_boot_locks", {})
+            for uid in [u for u, lk in boot_locks.items() if u not in self._pool and not lk.locked()]:
+                boot_locks.pop(uid, None)
+            active = set(self._pool)
+        for uid, entry in evicted:
+            # stop its worker threads and eviction scheduler, or they leak per evicted user
+            self._shutdown(uid, entry)
+            logger.info(f"PeterPool: Evicted idle session for user '{uid}'.")
+        try:
+            from engine.proactivity import prune_engines
+            from server.ws import _subscribers
+            prune_engines(active | set(_subscribers))
+        except Exception:
+            pass
+        return [uid for uid, _ in evicted]
 
     def _shutdown(self, uid: str, entry: _Entry) -> None:
         try:

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from core.clock import Clock, SystemClock
 from core.logger import logger
+from core.paths import data_path
 
 
 class OutcomeLedger:
@@ -16,10 +17,28 @@ class OutcomeLedger:
     them. A ledger failure must never propagate to the caller.
     """
 
-    def __init__(self, db_path: str = "data/peter_graph.db", clock: Optional[Clock] = None):
+    def __init__(self, db_path: str = str(data_path("peter_graph.db")), clock: Optional[Clock] = None):
+        # The outcome tables come from the graph schema; make sure they exist, or every record
+        # for a store not opened by GraphMemory yet is silently dropped ("no such table").
+        try:
+            from memory.graph_store import GraphMemory
+            if not self._has_outcomes_table(db_path):
+                GraphMemory(database_path=db_path, clock=clock).close()
+        except Exception as e:
+            logger.warning(f"OutcomeLedger: could not prepare {db_path}: {e}")
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._clock = clock or SystemClock()
+
+    @staticmethod
+    def _has_outcomes_table(db_path: str) -> bool:
+        if not Path(db_path).exists():
+            return False
+        try:
+            with sqlite3.connect(db_path) as c:
+                return c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outcomes';").fetchone() is not None
+        except Exception:
+            return False
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path))

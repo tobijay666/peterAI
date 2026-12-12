@@ -27,7 +27,7 @@ class VoiceAgent(BaseAgent):
             agent_id="voice",
             name="Voice",
             system_prompt=system_prompt,
-            policy=["groq", "nvidia", "openrouter", "huggingface"],
+            policy=["groq", "nvidia", "openrouter", "huggingface", "ollama"],
             tool_names=["tts_speak"],
             max_steps=3,
             router=router,

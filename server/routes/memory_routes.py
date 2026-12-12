@@ -37,7 +37,7 @@ router = APIRouter(prefix="/api/memory", tags=["memory"])
 # ---------------------------------------------------------------------------
 
 @router.get("/search")
-async def search_memory(
+def search_memory(
     q:    str,
     n:    int             = 10,
     ns:   Optional[str]  = Query(None),
@@ -81,7 +81,7 @@ async def search_memory(
 # ---------------------------------------------------------------------------
 
 @router.get("/stats")
-async def memory_stats(
+def memory_stats(
     user: UserContext = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Return per-namespace counts, total count, kind breakdown, and limit."""
@@ -100,7 +100,7 @@ class PinRequest(BaseModel):
 
 
 @router.post("/pin")
-async def pin_memory(
+def pin_memory(
     body: PinRequest,
     user: UserContext = Depends(get_current_user),
 ) -> Dict[str, Any]:
@@ -122,15 +122,22 @@ async def pin_memory(
 # ---------------------------------------------------------------------------
 
 @router.delete("/clear")
-async def clear_memory(
+def clear_memory(
     namespace: Optional[str] = Query(None),
     user: UserContext = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Delete all unpinned records.  Pass ?namespace=peter to clear one namespace."""
+    """Delete unpinned records. With ?namespace=peter only that namespace is cleared.
+
+    Without a namespace this is a full reset of everything unpinned (see /reset): clearing
+    records alone left every topic in place, and the next sleep cycle researched them again."""
+    if not namespace:
+        from server.memory_reset import reset_everything
+        out = reset_everything(user)
+        return {"ok": True, "deleted": out["records"], **out}
     peter, _, _, _l = pool.get_or_create(user)
     vector = peter.vector
     deleted = 0
-    namespaces = [namespace] if namespace else vector.list_namespaces()
+    namespaces = [namespace]
     for ns in namespaces:
         try:
             recs = vector.get_all_records(ns)
@@ -141,12 +148,26 @@ async def clear_memory(
     return {"ok": True, "deleted": deleted}
 
 
+def _reset(peter: Any) -> Dict[str, int]:
+    from memory.forget import reset_memory
+    knowledge = getattr(getattr(peter, "cognition", None), "knowledge", None)
+    return reset_memory(peter.vector, peter.graph, knowledge=knowledge)
+
+
+@router.post("/reset")
+def reset_memory_route(user: UserContext = Depends(get_current_user)) -> Dict[str, Any]:
+    """Forget everything that is not pinned: memories, topics, curiosity queue, learned skills,
+    conversation history, insights, event log, snapshots - nothing comes back (no deja vu)."""
+    from server.memory_reset import reset_everything
+    return {"ok": True, **reset_everything(user)}
+
+
 # ---------------------------------------------------------------------------
 # Delete single record  ← MUST be last (catches /{memory_id})
 # ---------------------------------------------------------------------------
 
 @router.delete("/{memory_id}")
-async def delete_memory(
+def delete_memory(
     memory_id: str,
     user:      UserContext = Depends(get_current_user),
 ) -> Dict[str, Any]:

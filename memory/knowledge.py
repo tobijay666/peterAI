@@ -11,6 +11,7 @@ Research (Stage 3) and the sleep cycle (Stage 5) both go through here.
 """
 from __future__ import annotations
 
+import functools
 from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -19,6 +20,7 @@ from core.cognition_config import cognition_config
 from core.events import emit
 from core.logger import logger
 from memory.graph_store import GraphMemory
+from memory.topic_guard import TopicRejected, check_topic
 from memory.usage import UsageTracker
 from memory.vector_store import CollectionBudget, VectorMemory, label_key, slugify, topic_slug
 
@@ -26,6 +28,21 @@ _ID_PREFIX = {"entity": "ent_", "abstraction": "abs_"}
 SYMMETRIC_RELATIONS = ("related_to", "similar_to", "bridges")
 # Topic-topic relations that carry a vector weight (centroid cosine) and record-level links
 WEIGHTED_RELATIONS = ("abstracts", "related_to", "bridges", "similar_to", "has_subject")
+
+
+def _locked(method):
+    """Run a check-then-write KnowledgeStore method under the store's per-user write lock, so
+    chat-time research, the learning thread and the sleep cycle cannot interleave and write
+    the same node, copy or claim twice."""
+    @functools.wraps(method)
+    def wrapper(self, *a, **kw):
+        with self.vector.write_lock:
+            return method(self, *a, **kw)
+    return wrapper
+
+
+class MemoryRetired(RuntimeError):
+    """Raised by a KnowledgeStore whose memory was reset (see KnowledgeStore.retired)."""
 
 
 class KnowledgeStore:
@@ -40,6 +57,10 @@ class KnowledgeStore:
         self.on_linked = None   # callback(src, dst, relation) -> extra edge data (vector weight)
         self.after_linked = None  # callback(edge_id, src, dst, relation) after a weighted edge is stored
         self.on_records_changed = None  # callback(event, node_id, record_ids) (vector links, Part C)
+        # Set when the memory is reset: work still running on this (old) store - a research
+        # thread, a sleep step, a turn's after-learning - must not write the forgotten topics
+        # back into the fresh memory (the "deja vu" bug)
+        self.retired = False
         self.on_refreshed = None  # callback(node) after a batch of writes (refresh_stats)
         # During a batch (sleep bulk phases) the per-edge weight / record-link work and the
         # per-node refresh are skipped — the end-of-sleep VectorGraph.refresh_all does it all
@@ -117,6 +138,7 @@ class KnowledgeStore:
 
     # ------------------------------------------------------------------ create
 
+    @_locked
     def ensure_node(
         self,
         label: str,
@@ -129,11 +151,14 @@ class KnowledgeStore:
         confidence: float = 0.5,
     ) -> Tuple[Dict[str, Any], bool]:
         """Return (node, created). Creating a node also creates its collection.
+        Raises MemoryRetired after the memory was reset.
 
         The collection is created first so a BudgetExceeded leaves nothing
         half-made. A new node starts with a baseline activation (access_count
         = 1) so it is not instantly a prune candidate.
         """
+        if self.retired:
+            raise MemoryRetired("memory was reset; this store no longer takes new knowledge")
         existing = self.find_node(label)
         if existing:
             new_aliases = [a for a in aliases if a and GraphMemory.normalize_alias(a)
@@ -144,6 +169,10 @@ class KnowledgeStore:
                 self.index_aliases(existing)
             return existing, False
 
+        ok, why = check_topic(label)
+        if not ok:
+            logger.warning(f"KnowledgeStore: refused topic {label[:60]!r}: {why}")
+            raise TopicRejected(f"'{label[:60]}' is not a topic ({why})")
         node_id, namespace = self._free_id(label, kind)
         if cycle_id is None and budget is not None:
             cycle_id = budget.cycle_id or None
@@ -198,6 +227,8 @@ class KnowledgeStore:
 
     def add_record(self, node: Dict[str, Any], text: str, metadata: Optional[Dict[str, Any]] = None,
                    embedding: Optional[List[float]] = None, importance: float = 0.5) -> str:
+        if self.retired:
+            raise MemoryRetired("memory was reset; this store no longer takes new knowledge")
         namespace = node.get("collection") or VectorMemory.knowledge_namespace(node["label"])
         meta = {"node_id": node["id"], "trust": "untrusted_web", "confidence": 0.5}
         meta.update({k: v for k, v in (metadata or {}).items() if isinstance(v, (str, int, float, bool))})
@@ -238,6 +269,11 @@ class KnowledgeStore:
             return
         reg = self.graph.get_collection(namespace)
         if reg is None:
+            if event == "deleted":           # an agent-namespace record: nothing else points at it but links
+                try:
+                    self.graph.delete_vector_links_for_records(list(ids))
+                except Exception as e:
+                    logger.debug(f"KnowledgeStore: link cleanup for deleted records failed: {e}")
             return
         self.graph.update_collection_stats(namespace, record_count=self.vector.count(namespace))
         if event == "deleted":
@@ -272,6 +308,7 @@ class KnowledgeStore:
                 total += self.vector.delete_ids(c["name"], ids)
         return total
 
+    @_locked
     def copy_records(self, target: Dict[str, Any], source: Dict[str, Any], records: List[Dict[str, Any]],
                      limit: Optional[int] = None) -> int:
         """Copy records of `source` into the hub `target` with provenance (origin_id / origin_node /
@@ -305,6 +342,7 @@ class KnowledgeStore:
             copied += 1
         return copied
 
+    @_locked
     def refresh_copies(self, hub: Dict[str, Any]) -> Dict[str, int]:
         """Sleep: drop copies whose original is gone or no longer below this hub; refresh the
         text of copies whose original changed. Returns {"removed", "updated"}."""
@@ -318,8 +356,13 @@ class KnowledgeStore:
         stale: List[str] = []
         by_coll: Dict[str, List[Dict[str, Any]]] = {}
         below: Dict[str, bool] = {}
-        for r in copies:
+        seen_origin: set = set()
+        for r in sorted(copies, key=lambda x: (float((x.get("metadata") or {}).get("created_at") or 0.0), x["id"])):
             m = r["metadata"]
+            # Two copies of one original in the same hub (left by earlier failed reads): keep the oldest
+            if m["origin_id"] in seen_origin:
+                stale.append(r["id"]); continue
+            seen_origin.add(m["origin_id"])
             onode = str(m.get("origin_node") or "")
             node = self.graph.get_node(onode) if onode else None
             if node is None or node.get("status") == "pruned":
@@ -445,6 +488,7 @@ class KnowledgeStore:
 
     # ------------------------------------------------------------------ merge
 
+    @_locked
     def merge_nodes(self, keeper: Dict[str, Any], loser: Dict[str, Any], turn_id: str = "",
                     dedupe_similarity: float = 0.9) -> Dict[str, int]:
         """Fold a near-duplicate node into `keeper`: its records (stored embeddings, near-identical
@@ -508,6 +552,7 @@ class KnowledgeStore:
 
     # ------------------------------------------------------------------ remove
 
+    @_locked
     def remove_node(self, node_id: str, turn_id: str = "") -> bool:
         """Prune a node and everything bound to it. Pinned nodes are refused."""
         node = self.graph.get_node(node_id)
@@ -548,6 +593,8 @@ class KnowledgeStore:
         except Exception as e:
             logger.debug(f"KnowledgeStore: curiosity cleanup for {node_id} failed: {e}")
         ok = self.graph.delete_node(node_id)
+        if ok:
+            self.graph.set_meta(f"fill:{node_id}", None)     # its research back-off record
         if ok and children:
             from memory.hierarchy import ensure_primary
             for c in children:          # a member that lost its primary hub gets another one

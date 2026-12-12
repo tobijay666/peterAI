@@ -55,6 +55,9 @@ class GraphRecallResult:
     route: List[str] = field(default_factory=list)   # stored path subject -> ... -> topic
     # record-level vector links followed: {edge_id, from_node, to_node, from_record, to_record, similarity}
     vector_links: List[Dict[str, Any]] = field(default_factory=list)
+    # spreading activation: node id -> activation (1.0 = matched topic); edges made stronger
+    activation: Dict[str, float] = field(default_factory=dict)
+    reinforced: List[str] = field(default_factory=list)
 
     @property
     def matched_nodes(self) -> List[Dict[str, Any]]:
@@ -88,7 +91,10 @@ class GraphRecall:
         if not ns or not self.vector.has_collection(ns):
             return []
         try:
-            hits = self.vector.recall(ns, query, n_results=top_k, silent=True)
+            # Candidates are not counted as used: only facts that reach the prompt are touched
+            # (ContextBuilder), in one write per collection. Touching every candidate of every
+            # activated topic cost a Chroma update each (~30 ms) and kept unused facts alive.
+            hits = self.vector.recall(ns, query, n_results=top_k, silent=True, touch=False)
         except Exception as e:
             logger.warning(f"GraphRecall: search in {ns} failed: {e}")
             return []
@@ -152,6 +158,106 @@ class GraphRecall:
                 if ln["edge_id"] not in result.edges:
                     result.edges.append(ln["edge_id"])
 
+    # ------------------------------------------------------------------ spreading activation
+
+    def edge_strength(self, e: Dict[str, Any], now: Optional[float] = None) -> float:
+        """How strongly an edge carries activation, in [0.5, 1.2]: its vector weight (meaning
+        similarity of the two topics, 0.5 when not yet computed) raised by recent use - an
+        edge recall keeps using gets stronger; the boost halves every ``reinforce_half_life_days``
+        without use (what fires together wires together, and fades when it stops)."""
+        import math
+        data = e.get("data") or {}
+        w = data.get("weight")
+        base = 0.75 + 0.25 * max(0.0, min(1.0, float(w))) if isinstance(w, (int, float)) else 0.875
+        uses = int(data.get("uses") or 0)
+        if uses <= 0:
+            return base
+        last = float(data.get("last_used") or 0.0)
+        now = now if now is not None else self.graph._clock.now()
+        half = float(self.cfg.get("reinforce_half_life_days", 30)) * 86400.0
+        fade = 0.5 ** (max(0.0, now - last) / half) if half > 0 else 1.0
+        return min(1.2, base * (1.0 + 0.1 * math.log1p(uses) * fade))
+
+    def _spread(self, seeds: List[Dict[str, Any]], query: str, nweight: float, max_nb: int, top_k: int,
+                by_id: Dict[str, Dict[str, Any]], result: "GraphRecallResult",
+                reached: Dict[str, Optional[str]]) -> None:
+        hops = int(self.cfg.get("max_hops", 2))
+        decay = float(self.cfg.get("hop_decay", 0.7))
+        floor = float(self.cfg.get("min_activation", 0.15))
+        cap = int(self.cfg.get("max_spread", 8))
+        now = self.graph._clock.now()
+        act: Dict[str, float] = {n["id"]: 1.0 for n in seeds}
+        for n in seeds:
+            reached.setdefault(n["id"], None)
+        frontier = [(n, 1.0) for n in seeds]
+        spread = 0
+        for hop in range(1, hops + 1):
+            if max_nb <= 0 or not frontier:
+                break
+            nxt = []
+            for node, a in frontier:
+                cands = []
+                for e in self.graph.edges_of(node["id"]):
+                    if e["relation"] not in NEIGHBOUR_RELATIONS:
+                        continue
+                    other_id = e["dst"] if e["src"] == node["id"] else e["src"]
+                    if other_id in act:
+                        continue
+                    cands.append((self.edge_strength(e, now), e, other_id))
+                cands.sort(key=lambda t: (-t[0], t[2]))
+                taken = 0
+                for strength, e, other_id in cands:
+                    if taken >= max_nb or spread >= cap:
+                        break
+                    other = self.graph.get_node(other_id)
+                    if not other or other.get("status") == "pruned" or not other.get("collection"):
+                        continue
+                    level = a * (nweight if hop == 1 else decay) * strength
+                    if level < floor:
+                        continue
+                    taken += 1
+                    spread += 1
+                    act[other_id] = level
+                    reached[other_id] = e["id"]
+                    result.edges.append(e["id"])
+                    if other_id not in result.path:
+                        result.path.append(other_id)
+                    for h in self._search(other, query, level, max(2, top_k // 2)):
+                        if h["id"] not in by_id or by_id[h["id"]]["score"] < h["score"]:
+                            by_id[h["id"]] = h
+                    nxt.append((other, level))
+            frontier = nxt
+        result.activation = {k: round(v, 4) for k, v in act.items()}
+
+    def _reinforce(self, result: "GraphRecallResult", reached: Dict[str, Optional[str]],
+                   turn_id: str, emit_events: bool) -> None:
+        """Edges that carried activation to a topic whose facts made the answer get stronger
+        (uses + 1, last_used = now), along the whole chain back to the matched topic."""
+        if not self.cfg.get("reinforce", True) or not reached:
+            return
+        top = int(self.cfg["top_k"])
+        useful = {h.get("node_id") for h in result.hits[:top]}
+        now = self.graph._clock.now()
+        done: List[str] = []
+        for nid in useful:
+            cur, guard = nid, 0
+            while cur and reached.get(cur) and guard < 8:
+                guard += 1
+                eid = reached[cur]
+                if eid in done:
+                    break
+                e = self.graph.get_edge(eid)
+                if e is None:
+                    break
+                uses = int((e.get("data") or {}).get("uses") or 0) + 1
+                self.graph.update_edge_data(eid, uses=uses, last_used=now)
+                done.append(eid)
+                cur = e["src"] if e["dst"] == cur else e["dst"]      # back towards the matched topic
+        if done:
+            result.reinforced = done
+            if emit_events:
+                emit("edges_reinforced", user_id=self.graph.user_id, turn_id=turn_id, edges=done)
+
     def _record_fallback(self, query: str, resolution: Resolution) -> None:
         """No entity node matched: look inside knowledge collections for a closely matching
         record (knowledge about a sub-topic is often stored under its parent topic, e.g.
@@ -210,22 +316,12 @@ class GraphRecall:
             for h in self._search(node, query, 1.0, top_k):
                 if h["id"] not in by_id or by_id[h["id"]]["score"] < h["score"]:
                     by_id[h["id"]] = h
-            # 1-hop neighbours (abstractions above, related / bridged peers)
-            taken = 0
-            for e in self.graph.edges_of(node["id"]):
-                if taken >= max_nb or e["relation"] not in NEIGHBOUR_RELATIONS:
-                    continue
-                other_id = e["dst"] if e["src"] == node["id"] else e["src"]
-                other = self.graph.get_node(other_id)
-                if not other or other.get("status") == "pruned" or not other.get("collection"):
-                    continue
-                taken += 1
-                result.edges.append(e["id"])
-                if other_id not in result.path:
-                    result.path.append(other_id)
-                for h in self._search(other, query, nweight, max(2, top_k // 2)):
-                    if h["id"] not in by_id or by_id[h["id"]]["score"] < h["score"]:
-                        by_id[h["id"]] = h
+        # Spreading activation from the matched topics over stored edges (abstractions above
+        # and below, related / bridged / similar peers): strongest edges first, the activation
+        # falling with each hop and with weaker edges; every activated topic's own vectors are
+        # searched at its activation. reached[node] = edge that brought the activation there.
+        reached: Dict[str, Optional[str]] = {}
+        self._spread(resolution.nodes, query, nweight, max_nb, top_k, by_id, result, reached)
 
         try:
             self._follow_vector_links(by_id, result)
@@ -244,5 +340,8 @@ class GraphRecall:
             path = route_nodes + [n for n in result.path if n not in route_nodes]
             emit("traverse", user_id=self.graph.user_id, turn_id=turn_id, query=query[:120],
                  path=path, edges=route_edges + result.edges, memory_ids=[h["id"] for h in result.hits],
-                 unmatched=resolution.unmatched, vector_links=result.vector_links)
+                 unmatched=resolution.unmatched, vector_links=result.vector_links,
+                 activation=result.activation)
+        if touch:          # after the traverse event: the view pulses the path, then strengthens it
+            self._reinforce(result, reached, turn_id, emit_events)
         return result

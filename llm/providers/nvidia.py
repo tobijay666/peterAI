@@ -1,6 +1,6 @@
 """NVIDIA NIM provider implementation."""
 
-from typing import List
+from typing import List, Optional
 from llm.providers.base import BaseProvider
 
 
@@ -13,6 +13,7 @@ class NvidiaProvider(BaseProvider):
         api_key_env: str = "NVIDIA_API_KEY",
         models: List[str] = None,
         priority: int = 10,
+        timeout: Optional[float] = None,
     ):
         if models is None:
             models = [
@@ -24,5 +25,6 @@ class NvidiaProvider(BaseProvider):
                 "meta/llama-3.3-70b-instruct",
             ]
         super().__init__(
-            name=name, base_url=base_url, api_key_env=api_key_env, models=models, priority=priority
+            name=name, base_url=base_url, api_key_env=api_key_env, models=models, priority=priority,
+            timeout=timeout,
         )

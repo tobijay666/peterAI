@@ -1,302 +1,240 @@
 /**
- * Memory browser panel — Phase 7.
+ * Memory browser: search, filter and curate what Peter remembers.
  *
- * Features:
- *  • Usage meter: shows total / limit with a coloured bar
- *  • Namespace tabs: one tab per agent namespace, plus "All"
- *  • Search with debounce
- *  • Sort: by importance (desc) or by recency
- *  • Kind filter: all / episode / semantic / finding / skill_trigger / legacy
- *  • Expandable full-text preview on each card
- *  • Per-record: pin/unpin, delete (with confirmation)
- *  • Bulk clear: unpinned only, per namespace or all
- *  • Refreshes when a "learned", "store" or "skill_created" socket event arrives
+ *  • Usage meter (total / limit)
+ *  • Source chips: only namespaces that hold memories, with human names
+ *    ("Peter", "Henna" for the knowledge collection k_henna)
+ *  • Search with debounce, sort, kind filter
+ *  • Per memory: expand, pin / unpin, delete (inline confirmation)
+ *  • "Clear unpinned" lives behind a "More" menu and an explicit confirmation
+ *  • Refreshes on "learned", "store" and "skill_created" events
+ *
+ * Built with h() only: memory text is user/model text and is inserted as text.
  */
-
 import { apiFetch } from '../api/client';
 import type { PeterSocket, MindEvent } from '../live/socket';
+import { h, clear } from '../ui/dom';
+import { icon } from '../ui/icons';
+import { emptyState, errorState, skeleton } from '../ui/states';
+import { toast } from '../ui/toast';
 
-const NAMESPACES = ['peter','researcher','librarian','qa','voice','filesystem','devops'];
-const KIND_LABELS: Record<string,string> = {
-  episode:       'Episode',
-  semantic:      'Semantic',
-  finding:       'Finding',
-  skill_trigger: 'Skill',
-  legacy_finding:'Legacy',
-};
-const KIND_COLOURS: Record<string,string> = {
-  episode:       '#7c9eff',
-  semantic:      '#a8ff7c',
-  finding:       '#ffe07c',
-  skill_trigger: '#ffd700',
-  legacy_finding:'#888',
+const KIND_LABELS: Record<string, string> = {
+  episode: 'Conversation', semantic: 'Fact', claim: 'Researched fact', finding: 'Finding', skill_trigger: 'Skill', legacy_finding: 'Older note', task: 'Task',
 };
 
 interface MemItem {
-  id:         string;
-  document:   string;
-  namespace:  string;
-  agent:      string;
-  importance: number;
-  pinned:     boolean;
-  kind:       string;
-  score:      number;
+  id: string; document: string; namespace: string; agent: string;
+  importance: number; pinned: boolean; kind: string; score: number;
+}
+interface MemStats { total: number; limit: number; namespaces: Record<string, number>; by_kind: Record<string, number> }
+
+let externalSearch: ((q: string) => void) | null = null;
+
+/** Run a search from outside the panel (command palette). */
+export function search(q: string): void { externalSearch?.(q); }
+
+/** "k_wedding_henna" → "Wedding henna"; "peter" → "Peter". */
+export function nsLabel(ns: string): string {
+  const raw = ns.startsWith('k_') ? ns.slice(2) : ns;
+  const words = raw.replace(/[_-]+/g, ' ').trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : ns;
 }
 
-interface MemStats {
-  total:      number;
-  limit:      number;
-  namespaces: Record<string, number>;
-  by_kind:    Record<string, number>;
+function importanceLabel(v: number): string {
+  return v >= 0.7 ? 'High importance' : v >= 0.4 ? 'Medium importance' : 'Low importance';
 }
 
 export function mount(root: HTMLElement, socket?: PeterSocket): void {
-  root.innerHTML = `
-    <div class="mem-browser">
-      <h3 class="panel-title">Memory browser</h3>
-
-      <!-- Usage meter -->
-      <div class="mem-usage" id="mem-usage">
-        <div class="mem-usage-bar"><div class="mem-usage-fill" id="mem-usage-fill"></div></div>
-        <span class="mem-usage-label" id="mem-usage-label">Loading…</span>
-      </div>
-
-      <!-- Namespace tabs -->
-      <div class="mem-tabs" id="mem-tabs">
-        <button class="mem-tab active" data-ns="__all__">All</button>
-        ${NAMESPACES.map(ns => `<button class="mem-tab" data-ns="${ns}">${ns}</button>`).join('')}
-      </div>
-
-      <!-- Controls row -->
-      <div class="mem-controls">
-        <input  id="mem-query"     class="mem-search-input" type="search" placeholder="Search memories…" />
-        <select id="mem-sort"      class="mem-select" title="Sort">
-          <option value="score">Relevance</option>
-          <option value="importance">Importance</option>
-          <option value="recent">Recency</option>
-        </select>
-        <select id="mem-kind-filt" class="mem-select" title="Kind">
-          <option value="">All kinds</option>
-          ${Object.entries(KIND_LABELS).map(([k,v]) => `<option value="${k}">${v}</option>`).join('')}
-        </select>
-      </div>
-
-      <!-- Actions row -->
-      <div class="mem-actions">
-        <button id="mem-btn-search"  class="btn-sm">Search</button>
-        <button id="mem-btn-clear"   class="btn-sm btn-danger" title="Delete all unpinned in current namespace">Clear unpinned</button>
-      </div>
-
-      <!-- Results -->
-      <ul id="mem-list" class="mem-list"></ul>
-    </div>
-  `;
-
-  /* ---------- state ---------- */
-  let currentNs  = '__all__';
+  clear(root);
+  let currentNs = '__all__';
   let lastResults: MemItem[] = [];
   let debounceTimer = 0;
 
-  const queryEl    = root.querySelector<HTMLInputElement>('#mem-query')!;
-  const sortEl     = root.querySelector<HTMLSelectElement>('#mem-sort')!;
-  const kindFiltEl = root.querySelector<HTMLSelectElement>('#mem-kind-filt')!;
-  const listEl     = root.querySelector<HTMLUListElement>('#mem-list')!;
-  const usageFill  = root.querySelector<HTMLElement>('#mem-usage-fill')!;
-  const usageLabel = root.querySelector<HTMLElement>('#mem-usage-label')!;
+  // ── usage ── //
+  const usageFill = h('div', { class: 'mem-usage-fill' });
+  const usageLabel = h('span', { class: 'mem-usage-label' }, 'Loading…');
+  const usage = h('div', { class: 'mem-usage' }, h('div', { class: 'mem-usage-bar' }, usageFill), usageLabel);
 
-  /* ---------- usage meter ---------- */
+  // ── source chips (filled from stats) ── //
+  const tabs = h('div', { class: 'mem-tabs', role: 'group', 'aria-label': 'Show memories from' });
+
+  // ── controls ── //
+  const queryEl = h('input', { class: 'mem-search-input', type: 'search', placeholder: 'Search memories…',
+    'aria-label': 'Search memories' }) as HTMLInputElement;
+  const sortEl = h('select', { class: 'mem-select', 'aria-label': 'Sort by' },
+    h('option', { value: 'score' }, 'Relevance'), h('option', { value: 'importance' }, 'Importance'),
+    h('option', { value: 'recent' }, 'Newest')) as HTMLSelectElement;
+  const kindFiltEl = h('select', { class: 'mem-select', 'aria-label': 'Filter by kind' },
+    h('option', { value: '' }, 'All kinds'),
+    ...Object.entries(KIND_LABELS).map(([k, v]) => h('option', { value: k }, v))) as HTMLSelectElement;
+  const searchBtn = h('button', { class: 'btn btn-sm', type: 'button', onclick: () => void doSearch() }, icon('search', 14), 'Search');
+
+  // destructive bulk action: behind a menu and a confirmation
+  const more = h('details', { class: 'mem-more' }, h('summary', { class: 'btn btn-sm btn-ghost', 'aria-label': 'More actions' }, 'More'));
+  const moreBody = h('div', { class: 'mem-more-body' });
+  more.appendChild(moreBody);
+  function resetMore(): void {
+    moreBody.replaceChildren(h('button', { class: 'btn btn-sm btn-danger', type: 'button', onclick: confirmClear }, 'Clear unpinned…'));
+  }
+  function confirmClear(): void {
+    const where = currentNs === '__all__' ? 'every source' : nsLabel(currentNs);
+    const yes = h('button', { class: 'btn btn-sm btn-danger', type: 'button', onclick: () => void clearUnpinned() }, 'Delete them');
+    moreBody.replaceChildren(h('p', { class: 'mem-confirm', role: 'alert' },
+      `Delete all unpinned memories in ${where}? This cannot be undone.`), yes,
+      h('button', { class: 'btn btn-sm', type: 'button', onclick: () => { resetMore(); more.open = false; } }, 'Cancel'));
+    yes.focus();
+  }
+  resetMore();
+
+  const controls = h('div', { class: 'mem-controls' }, queryEl, sortEl, kindFiltEl, searchBtn, more);
+  const listEl = h('ul', { class: 'mem-list', 'aria-live': 'polite' });
+  root.appendChild(h('div', { class: 'mem-browser' }, usage, tabs, controls, listEl));
+
+  function setList(node: Node): void { listEl.replaceChildren(h('li', { class: 'mem-state' }, node)); }
+
+  // ── data ── //
   async function refreshUsage(): Promise<void> {
     try {
-      const res   = await apiFetch('/api/memory/stats');
+      const res = await apiFetch('/api/memory/stats');
       if (!res.ok) return;
       const stats = await res.json() as MemStats;
-      const pct   = Math.min(100, (stats.total / Math.max(stats.limit, 1)) * 100);
+      const pct = Math.min(100, (stats.total / Math.max(stats.limit, 1)) * 100);
       usageFill.style.width = `${pct}%`;
-      usageFill.style.background = pct > 90 ? '#f07050' : pct > 70 ? '#f0c050' : '#50c090';
-      usageLabel.textContent = `${stats.total} / ${stats.limit} memories`;
-    } catch { /* ignore */ }
+      usageFill.style.background = pct > 90 ? 'var(--danger)' : pct > 70 ? 'var(--warn)' : 'var(--success)';
+      usageLabel.textContent = `${stats.total} of ${stats.limit} memories`;
+      renderTabs(stats.namespaces ?? {});
+    } catch { /* keep the old numbers */ }
   }
 
-  /* ---------- tabs ---------- */
-  root.querySelectorAll<HTMLButtonElement>('.mem-tab').forEach(btn => {
-    btn.addEventListener('click', () => {
-      root.querySelectorAll('.mem-tab').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      currentNs = btn.dataset['ns'] ?? '__all__';
-      doSearch();
-    });
-  });
+  function renderTabs(namespaces: Record<string, number>): void {
+    const withData = Object.entries(namespaces).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+    if (currentNs !== '__all__' && !withData.some(([ns]) => ns === currentNs)) currentNs = '__all__';
+    const chip = (ns: string, label: string, count?: number) => {
+      const on = ns === currentNs;
+      return h('button', { class: `chip chip-btn${on ? ' chip-on' : ''}`, type: 'button', 'aria-pressed': String(on),
+        title: ns === '__all__' ? 'All sources' : ns,
+        onclick: () => { currentNs = ns; renderTabs(namespaces); void doSearch(); } },
+        label, count !== undefined ? h('span', { class: 'dim' }, ` ${count}`) : null);
+    };
+    tabs.replaceChildren(chip('__all__', 'All'), ...withData.map(([ns, n]) => chip(ns, nsLabel(ns), n)));
+  }
 
-  /* ---------- search ---------- */
   async function doSearch(): Promise<void> {
-    const q    = queryEl.value.trim();
-    const kind = kindFiltEl.value;
-    listEl.innerHTML = '<li class="mem-loading">Loading…</li>';
-
+    const q = queryEl.value.trim();
+    setList(skeleton(3));
     try {
-      // Always fetch up to 100; filtering/sorting happens client-side
-      const ns_param = currentNs !== '__all__' ? `&ns=${encodeURIComponent(currentNs)}` : '';
-      const url = q
-        ? `/api/memory/search?q=${encodeURIComponent(q)}&n=100${ns_param}`
-        : `/api/memory/search?q=*&n=100${ns_param}`;
-      const res  = await apiFetch(url);
+      const nsParam = currentNs !== '__all__' ? `&ns=${encodeURIComponent(currentNs)}` : '';
+      const res = await apiFetch(`/api/memory/search?q=${encodeURIComponent(q || '*')}&n=100${nsParam}`);
+      if (!res.ok) throw new Error(String(res.status));
       const body = await res.json();
-      let items: MemItem[] = body.results ?? [];
-
-      // Filter by namespace tab (server doesn't support ns filter for /search yet)
-      if (currentNs !== '__all__') {
-        items = items.filter(i => i.namespace === currentNs);
-      }
-      // Filter by kind
-      if (kind) {
-        items = items.filter(i => i.kind === kind);
-      }
-      // Sort
-      const sort = sortEl.value;
-      if (sort === 'importance') items.sort((a, b) => b.importance - a.importance);
-      else if (sort === 'recent') items.reverse(); // server already returns newest last
-      // else: relevance (score) — already sorted by server
-
-      lastResults = items;
-      renderList(items);
+      lastResults = (body.results ?? []) as MemItem[];
+      renderList();
     } catch {
-      listEl.innerHTML = '<li class="mem-error">Search failed.</li>';
+      setList(errorState('Memory search failed.', () => void doSearch()));
     }
+  }
+
+  function filtered(): MemItem[] {
+    let items = [...lastResults];
+    if (currentNs !== '__all__') items = items.filter(i => i.namespace === currentNs);
+    if (kindFiltEl.value) items = items.filter(i => i.kind === kindFiltEl.value);
+    if (sortEl.value === 'importance') items.sort((a, b) => b.importance - a.importance);
+    else if (sortEl.value === 'recent') items.reverse();   // the server returns newest last
+    return items;
+  }
+
+  async function clearUnpinned(): Promise<void> {
+    const nsParam = currentNs !== '__all__' ? `?namespace=${encodeURIComponent(currentNs)}` : '';
+    try {
+      const res = await apiFetch(`/api/memory/clear${nsParam}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error(String(res.status));
+      const body = await res.json();
+      toast(`Deleted ${body.deleted ?? 0} memories`, { kind: 'success' });
+      if (!nsParam) {
+        // a full reset also emptied the chat, insights and the mind: reload so nothing on
+        // screen still shows what Peter has forgotten
+        setTimeout(() => location.reload(), 900);
+        return;
+      }
+      void refreshUsage(); void doSearch();
+    } catch {
+      toast('Could not clear memories', { kind: 'danger' });
+    }
+    resetMore(); more.open = false;
+  }
+
+  function renderList(): void {
+    const items = filtered();
+    if (!items.length) {
+      setList(emptyState('No memories found', queryEl.value.trim() ? 'Try a different search.' : 'Peter has not stored anything here yet.', 'db'));
+      return;
+    }
+    listEl.replaceChildren(...items.map(renderItem));
+  }
+
+  function renderItem(item: MemItem): HTMLElement {
+    const doc = item.document ?? '';
+    const long = doc.length > 140;
+    const text = h('div', { class: 'mem-doc-preview' }, long ? doc.slice(0, 140) + '…' : doc);
+    const pinFlag = h('span', { class: 'chip chip-sm mem-pin-flag', hidden: !item.pinned }, icon('pin', 12), 'Pinned');
+    const head = h('div', { class: 'mem-item-head' },
+      h('span', { class: `chip chip-sm mem-kind kind-${item.kind.replace(/[^a-z_]/gi, '')}` }, KIND_LABELS[item.kind] ?? item.kind),
+      h('span', { class: 'chip chip-sm', title: item.namespace }, nsLabel(item.namespace)),
+      h('span', { class: 'mem-imp' }, importanceLabel(item.importance ?? 0)), pinFlag);
+    const li = h('li', { class: `mem-item${item.pinned ? ' mem-item--pinned' : ''}` }, head, text);
+    if (long) {
+      let open = false;
+      const toggle = h('button', { class: 'btn btn-sm btn-ghost', type: 'button', 'aria-expanded': 'false', onclick: () => {
+        open = !open;
+        text.textContent = open ? doc : doc.slice(0, 140) + '…';
+        toggle.textContent = open ? 'Show less' : 'Show more';
+        toggle.setAttribute('aria-expanded', String(open));
+      } }, 'Show more');
+      li.appendChild(toggle);
+    }
+    const actions = h('div', { class: 'mem-item-actions' });
+    const pin = h('button', { class: 'btn btn-sm', type: 'button', onclick: async () => {
+      const res = await apiFetch('/api/memory/pin', { method: 'POST', body: JSON.stringify({ memory_id: item.id, pinned: !item.pinned }) });
+      if (!res.ok) { toast('Could not change the pin', { kind: 'danger' }); return; }
+      item.pinned = !item.pinned;
+      li.classList.toggle('mem-item--pinned', item.pinned);
+      pinFlag.hidden = !item.pinned;
+      pin.textContent = item.pinned ? 'Unpin' : 'Pin';
+    } }, item.pinned ? 'Unpin' : 'Pin');
+    const del = h('button', { class: 'btn btn-sm btn-danger', type: 'button', onclick: () => {
+      const yes = h('button', { class: 'btn btn-sm btn-danger', type: 'button', onclick: async () => {
+        const res = await apiFetch(`/api/memory/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+        if (res.ok) { li.remove(); void refreshUsage(); return; }
+        const body = await res.json().catch(() => ({}));
+        toast(String(body.detail ?? 'Delete failed (pinned memories cannot be deleted).'), { kind: 'danger' });
+        actions.replaceChildren(pin, del);
+      } }, 'Delete it');
+      actions.replaceChildren(h('span', { class: 'mem-confirm' }, 'Delete this memory for good?'), yes,
+        h('button', { class: 'btn btn-sm', type: 'button', onclick: () => actions.replaceChildren(pin, del) }, 'Cancel'));
+      yes.focus();
+    } }, 'Delete');
+    actions.append(pin, del);
+    li.appendChild(actions);
+    return li;
   }
 
   queryEl.addEventListener('input', () => {
-    clearTimeout(debounceTimer);
-    debounceTimer = window.setTimeout(doSearch, 350);
+    window.clearTimeout(debounceTimer);
+    debounceTimer = window.setTimeout(() => void doSearch(), 350);
   });
-  root.querySelector('#mem-btn-search')!.addEventListener('click', doSearch);
-  root.querySelector('#mem-sort')!.addEventListener('change', () => {
-    // Re-sort without re-fetching
-    const kind = kindFiltEl.value;
-    let items = [...lastResults];
-    if (kind) items = items.filter(i => i.kind === kind);
-    const sort = sortEl.value;
-    if (sort === 'importance') items.sort((a, b) => b.importance - a.importance);
-    renderList(items);
-  });
-  kindFiltEl.addEventListener('change', doSearch);
+  sortEl.addEventListener('change', renderList);
+  kindFiltEl.addEventListener('change', renderList);
 
-  /* ---------- bulk clear ---------- */
-  root.querySelector('#mem-btn-clear')!.addEventListener('click', async () => {
-    const nsLabel = currentNs === '__all__' ? 'ALL namespaces' : `"${currentNs}"`;
-    if (!confirm(`Delete ALL unpinned memories in ${nsLabel}?\nThis cannot be undone.`)) return;
-    const nsParam = currentNs !== '__all__' ? `?namespace=${encodeURIComponent(currentNs)}` : '';
-    try {
-      const res  = await apiFetch(`/api/memory/clear${nsParam}`, { method: 'DELETE' });
-      const body = await res.json();
-      listEl.innerHTML = `<li>Deleted ${body.deleted ?? 0} memories.</li>`;
-      refreshUsage();
-    } catch {
-      listEl.innerHTML = '<li class="mem-error">Clear failed.</li>';
-    }
-  });
-
-  /* ---------- render ---------- */
-  function renderList(items: MemItem[]): void {
-    if (!items.length) {
-      listEl.innerHTML = '<li class="mem-empty">No memories found.</li>';
-      return;
-    }
-    listEl.innerHTML = '';
-    items.forEach(item => {
-      const kindLabel  = KIND_LABELS[item.kind] ?? item.kind;
-      const kindColour = KIND_COLOURS[item.kind] ?? '#888';
-      const preview    = escapeHtml(item.document?.slice(0, 140) ?? '');
-      const full       = escapeHtml(item.document ?? '');
-      const imp        = (item.importance ?? 0).toFixed(2);
-      const pinIcon    = item.pinned ? '📌' : '📍';
-      const pinLabel   = item.pinned ? 'Unpin' : 'Pin';
-
-      const li = document.createElement('li');
-      li.className = `mem-item ${item.pinned ? 'mem-item--pinned' : ''}`;
-      li.innerHTML = `
-        <div class="mem-item-head">
-          <span class="mem-kind-badge" style="background:${kindColour}22;color:${kindColour};border:1px solid ${kindColour}55">${kindLabel}</span>
-          <span class="mem-ns-badge">${item.namespace}</span>
-          <span class="mem-imp">imp ${imp}</span>
-          ${item.pinned ? '<span class="mem-pin-flag">📌</span>' : ''}
-        </div>
-        <div class="mem-doc-preview" title="Click to expand">${preview}${item.document?.length > 140 ? '…' : ''}</div>
-        <div class="mem-doc-full hidden">${full}</div>
-        <div class="mem-item-actions">
-          <button class="btn-pin btn-sm" data-id="${item.id}" data-pinned="${item.pinned}">${pinIcon} ${pinLabel}</button>
-          <button class="btn-del btn-sm btn-danger" data-id="${item.id}">Delete</button>
-        </div>
-      `;
-
-      // Expand / collapse on preview click
-      const preview_el = li.querySelector<HTMLElement>('.mem-doc-preview')!;
-      const full_el    = li.querySelector<HTMLElement>('.mem-doc-full')!;
-      preview_el.style.cursor = 'pointer';
-      preview_el.addEventListener('click', () => {
-        const expanded = !full_el.classList.contains('hidden');
-        full_el.classList.toggle('hidden', expanded);
-        preview_el.classList.toggle('hidden', !expanded);
-      });
-
-      // Pin / unpin
-      li.querySelector<HTMLButtonElement>('.btn-pin')!.addEventListener('click', async (e) => {
-        const btn    = e.currentTarget as HTMLButtonElement;
-        const id     = btn.dataset['id']!;
-        const pinned = btn.dataset['pinned'] === 'true';
-        await apiFetch('/api/memory/pin', {
-          method: 'POST',
-          body:   JSON.stringify({ memory_id: id, pinned: !pinned }),
-        });
-        li.classList.toggle('mem-item--pinned', !pinned);
-        btn.dataset['pinned']  = String(!pinned);
-        btn.textContent        = (!pinned ? '📌 Unpin' : '📍 Pin');
-        li.querySelector<HTMLElement>('.mem-pin-flag')?.remove();
-        if (!pinned) {
-          const flag = document.createElement('span');
-          flag.className   = 'mem-pin-flag';
-          flag.textContent = '📌';
-          li.querySelector('.mem-item-head')?.appendChild(flag);
-        }
-        refreshUsage();
-      });
-
-      // Delete
-      li.querySelector<HTMLButtonElement>('.btn-del')!.addEventListener('click', async (e) => {
-        const btn = e.currentTarget as HTMLButtonElement;
-        const id  = btn.dataset['id']!;
-        if (!confirm('Permanently delete this memory?\nPinned memories cannot be deleted.')) return;
-        const res = await apiFetch(`/api/memory/${id}`, { method: 'DELETE' });
-        if (res.ok) {
-          li.style.opacity    = '0';
-          li.style.transition = 'opacity 0.3s';
-          setTimeout(() => li.remove(), 300);
-          refreshUsage();
-        } else {
-          const body = await res.json().catch(() => ({}));
-          alert(body.detail ?? 'Delete failed (record may be pinned).');
-        }
-      });
-
-      listEl.appendChild(li);
-    });
-  }
-
-  function escapeHtml(s: string): string {
-    return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-  }
-
-  /* ---------- live socket refresh ---------- */
   if (socket) {
     socket.onEvent((ev: MindEvent) => {
       if (ev.type === 'learned' || ev.type === 'store' || ev.type === 'skill_created') {
-        refreshUsage();
-        // Only re-run search if the query box is empty (don't interrupt active search)
-        if (!queryEl.value.trim()) doSearch();
+        void refreshUsage();
+        if (!queryEl.value.trim()) void doSearch();   // never interrupt an active search
       }
     });
   }
 
-  /* ---------- initial load ---------- */
-  refreshUsage();
-  doSearch();
+  externalSearch = (q: string) => { queryEl.value = q; void doSearch(); queryEl.focus(); };
+  void refreshUsage();
+  void doSearch();
 }

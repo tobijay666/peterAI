@@ -29,7 +29,8 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from core.cognition_config import cognition_config
 from core.events import emit
 from core.logger import logger
-from memory.vector_store import BudgetExceeded, CollectionBudget
+from memory.topic_guard import TopicRejected
+from memory.vector_store import BudgetExceeded, CollectionBudget, MemoryReadError
 
 COGNITIVE_KINDS = ["entity", "abstraction"]
 _DAY = 86400.0
@@ -127,61 +128,81 @@ class SleepCycle:
 
     # ================================================================== A. audit + prune
 
-    def _protected_bridges(self, nodes: List[Dict[str, Any]]) -> Set[str]:
-        """Nodes that are the only link between two kept nodes (cut vertices of the
-        entity/abstraction subgraph). Pruning them would split the web."""
+    def _adjacency(self, nodes: List[Dict[str, Any]]) -> Dict[str, Set[str]]:
         ids = {n["id"] for n in nodes}
         adj: Dict[str, Set[str]] = {i: set() for i in ids}
         for e in self.graph.list_edges(list(ids)):
             if e["src"] in ids and e["dst"] in ids and e["src"] != e["dst"]:
                 adj[e["src"]].add(e["dst"])
                 adj[e["dst"]].add(e["src"])
-        protected: Set[str] = set()
-        for x in ids:
-            nbrs = list(adj[x])
-            if len(nbrs) < 2:
+        return adj
+
+    @staticmethod
+    def _separates_kept(x: str, adj: Dict[str, Set[str]], kept: Set[str]) -> bool:
+        """True when removing x leaves kept (live) nodes in two or more separate parts that
+        x used to connect: pruning x would split the live part of the web."""
+        seen = {x}
+        parts_with_kept = 0
+        for start in adj[x]:
+            if start in seen:
                 continue
-            start = nbrs[0]
-            seen, stack = {start, x}, [start]
+            comp_has_kept, stack = False, [start]
+            seen.add(start)
             while stack:
                 cur = stack.pop()
+                comp_has_kept = comp_has_kept or cur in kept
                 for nb in adj[cur]:
                     if nb not in seen:
                         seen.add(nb)
                         stack.append(nb)
-            if any(nb not in seen for nb in nbrs[1:]):
-                protected.add(x)
-        return protected
-
-    def _structural(self, nodes: List[Dict[str, Any]]) -> Set[str]:
-        """Never pruned: main subjects (linked to Peter) and any node that still abstracts a
-        live topic (a hub is only as dead as its last child)."""
-        from memory.hierarchy import is_subject
-        live = {n["id"] for n in nodes}
-        keep = {n["id"] for n in nodes if is_subject(n)}
-        for e in self.graph.list_edges(list(live)):
-            if e["relation"] == "abstracts" and e["src"] in live and e["dst"] in live:
-                keep.add(e["src"])
-        return keep
+            parts_with_kept += comp_has_kept
+            if parts_with_kept >= 2:
+                return True
+        return False
 
     def _prune_candidates(self) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, float]]]:
+        """Nodes to fade / prune: unpinned, not a main subject, untouched for the window and
+        low in usage - minus the ones still holding live knowledge together:
+          * a hub with at least one child that is not itself a candidate (a whole unused
+            branch can go; a hub over a live topic stays),
+          * a node whose removal would split live nodes apart.
+        (Before, every hub with any child and every cut vertex were kept, so in a tree-shaped
+        memory only leaves could ever be forgotten.)"""
+        from memory.hierarchy import is_subject
         p = self.cfg["prune"]
         now = self._clock.now()
         scored = self.usage.recompute_all(COGNITIVE_KINDS, persist=not self.dry_run)
         nodes = [n for n in self.graph.all_nodes(COGNITIVE_KINDS) if n.get("status") != "pruned"]
-        protected = self._protected_bridges(nodes) | self._structural(nodes)
-        out = []
+        raw: Dict[str, Dict[str, Any]] = {}
         for n in nodes:
-            if n.get("pinned") or n["id"] in protected:
+            if n.get("pinned") or is_subject(n):
                 continue
             last = n.get("last_accessed")
             if last is None:
                 last = n.get("created_at") if n.get("created_at") is not None else now
             if now - float(last) < float(p["window_days"]) * _DAY:
                 continue
-            s = scored.get(n["id"], {"score": 0.0, "percentile": 0.0})
-            if s["percentile"] < float(p["percentile_floor"]) or s["score"] < float(p.get("score_floor", 0.05)):
-                out.append(n)
+            sc = scored.get(n["id"], {"score": 0.0, "percentile": 0.0})
+            if sc["percentile"] < float(p["percentile_floor"]) or sc["score"] < float(p.get("score_floor", 0.05)):
+                raw[n["id"]] = n
+        if not raw:
+            return [], scored
+        ids = {n["id"] for n in nodes}
+        children: Dict[str, Set[str]] = {}
+        for e in self.graph.list_edges(list(ids)):
+            if e["relation"] == "abstracts" and e["src"] in ids and e["dst"] in ids:
+                children.setdefault(e["src"], set()).add(e["dst"])
+        # A hub stays while any child stays (repeat: keeping a hub can keep its parent)
+        changed = True
+        while changed:
+            changed = False
+            for hid in list(raw):
+                if any(c not in raw for c in children.get(hid, ())):
+                    raw.pop(hid)
+                    changed = True
+        kept = ids - set(raw)
+        adj = self._adjacency(nodes)
+        out = [n for nid, n in raw.items() if not self._separates_kept(nid, adj, kept)]
         return out, scored
 
     def audit(self) -> None:
@@ -209,7 +230,10 @@ class SleepCycle:
         now = self._clock.now()
         candidates, _ = self._prune_candidates()
         cand_ids = {n["id"] for n in candidates}
-        for n in self.graph.all_nodes(COGNITIVE_KINDS):
+        # members before their hubs, so a hub never re-parents children that go too
+        fading = [n for n in self.graph.all_nodes(COGNITIVE_KINDS) if n.get("status") == "fading"]
+        fading.sort(key=lambda n: (n.get("kind") == "abstraction", n["id"]))
+        for n in fading:
             if n.get("status") != "fading":
                 continue
             since = n.get("fading_since")
@@ -281,9 +305,14 @@ class SleepCycle:
             if len(comp) < 2:
                 continue
             comp_set = set(comp)
-            # Already covered: one abstraction already abstracts every member
+            # Already covered: one abstraction already abstracts every member. A main subject
+            # ("Culture", or the catch-all "General knowledge") is a whole field, not a theme:
+            # topics under the same subject still get their own theme hub
             covered = False
+            from memory.hierarchy import is_subject as _is_subj
             for absn in self.graph.get_nodes_by_kind("abstraction"):
+                if _is_subj(absn):
+                    continue
                 kids = {e["dst"] for e in self.graph.edges_of(absn["id"])
                         if e["relation"] == "abstracts" and e["src"] == absn["id"]}
                 if comp_set <= kids:
@@ -354,6 +383,9 @@ class SleepCycle:
                                                               cycle_id=self.cycle_id, aliases=[])
                 except BudgetExceeded:
                     break
+                except TopicRejected as e:
+                    self.report.errors.append(f"abstraction name refused: {e}")
+                    continue
                 if created:
                     self.report.collections_created.append(node["collection"])
             else:
@@ -362,7 +394,11 @@ class SleepCycle:
             # Embedding migration: copy (D1) the records that sit close to the group's centroid,
             # with provenance, never twice (same origin or same text) - KnowledgeStore.copy_records
             for m in g["members"]:
-                recs = self.vector.get_all_records(m["collection"])
+                try:
+                    recs = self.vector.get_all_records(m["collection"])
+                except MemoryReadError as e:
+                    self.report.errors.append(f"abstraction read {m['id']}: {e}")
+                    continue
                 ranked = sorted(((_dot(_unit(r["embedding"]), g["centroid"]), r) for r in recs if r.get("embedding")),
                                 key=lambda t: -t[0])
                 chosen = [r for sim, r in ranked if sim >= floor][:per_member]
@@ -557,6 +593,11 @@ class SleepCycle:
         if curiosity is None or research is None:
             return
         k = int(self.cfg["research_items_per_cycle"])
+        if not self.dry_run:
+            try:
+                curiosity.expire_old()               # stale open questions go before picking
+            except Exception as e:
+                self.report.errors.append(f"curiosity expiry: {e}")
         if self.dry_run:
             self.report.researched = [{"question": it["question"], "dry_run": True} for it in curiosity.list(limit=k)]
             return
@@ -631,6 +672,14 @@ class SleepCycle:
                 self.report.copies_updated += r["updated"]
             except Exception as e:
                 self.report.errors.append(f"refresh_copies {n['id']}: {e}")
+        # One connected memory: questions under topics, topics under subjects under Peter;
+        # empty topics research gave up on are removed (memory.connectivity)
+        if hasattr(self.cog, "connect"):
+            try:
+                fixed = self.cog.connect(budget=self.budget)
+                self.report.repaired += sum(v for k, v in fixed.items() if k != "still_unreachable")
+            except Exception as e:
+                self.report.errors.append(f"connect: {e}")
         self.reconcile_counts()
         vg = getattr(self.cog, "vgraph", None)
         if vg is not None:

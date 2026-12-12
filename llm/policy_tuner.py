@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from core.clock import Clock, SystemClock
 from core.logger import logger
+from core.paths import data_path
 
-PROPOSALS_DIR = Path("data/evolution/proposals")
+PROPOSALS_DIR = data_path("evolution", "proposals")
 
 PROTECTED_PATHS = [
     "config/guardrails.json",

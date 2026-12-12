@@ -1,0 +1,9 @@
+# Everything Peter needs, in one command (use the project's virtual environment):
+#     pip install -r requirements-all.txt
+#     python scripts/setup_voice.py
+# requirements.txt and requirements-web.txt are identical to the visualization branch;
+# this branch only ADDS the files below, so switching branches never breaks either one.
+-r requirements.txt
+-r requirements-web.txt
+-r requirements-voice.txt
+playwright>=1.44.0   # headless browser for scripts/ui_smoke.py (then: python -m playwright install chromium)

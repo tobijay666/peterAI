@@ -1,6 +1,6 @@
 """In-process pub/sub event bus for decoupled component communication."""
 
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 from core.logger import logger
 
 EventHandler = Callable[[str, Dict[str, Any]], None]
@@ -18,6 +18,12 @@ class EventBus:
             self._subscribers[topic] = []
         self._subscribers[topic].append(handler)
         logger.debug(f"EventBus: Subscribed handler to [{topic}]")
+
+    def unsubscribe(self, topic: str, handler: EventHandler) -> None:
+        """Remove a handler (no error if it was not subscribed)."""
+        handlers = self._subscribers.get(topic, [])
+        if handler in handlers:
+            handlers.remove(handler)
 
     def publish(self, topic: str, payload: Dict[str, Any]) -> None:
         """Publishes a event payload to all matching topic subscribers."""
@@ -49,6 +55,7 @@ import json as _json
 import threading as _threading
 import time as _time
 from pathlib import Path as _Path
+from core.paths import data_path
 
 _log_lock = _threading.Lock()
 
@@ -94,6 +101,10 @@ MIND_EVENTS: Dict[str, str] = {
     "node_pruned":      "node_id, collection",
     "layout_updated":   "moves [{node_id, position}] after the sleep-time refit",
     "sleep_end":        "report",
+    # Phase P/V
+    "answer_delta":     "text (one guardrail-approved sentence of a streamed answer)",
+    "insight":          "id, kind, severity, title, body, node_ids, actions, deliver (inbox | toast)",
+    "digest":           "since, count, titles, ids (on return after a long absence)",
 }
 
 EVENT_TOPICS = [
@@ -103,10 +114,19 @@ EVENT_TOPICS = [
 ] + [f"mind.{name}  ({fields})" for name, fields in MIND_EVENTS.items()]
 
 
+# Live-only events: shown in the browser as they happen but never written to the
+# replay log (one answer_delta per streamed sentence would bloat it and duplicate
+# every answer in plain text).
+TRANSIENT_EVENTS = frozenset({"answer_delta"})
+MAX_LOG_BYTES = 16 * 1024 * 1024      # events.jsonl rotates to events.1.jsonl past this size
+
+
 def emit(
     event_type: str,
     user_id: str = "local",
     turn_id: str = "",
+    *,
+    persist: Optional[bool] = None,
     **kwargs: Any,
 ) -> None:
     """Emit a structured mind-view event.
@@ -116,6 +136,7 @@ def emit(
                     "llm_call", "tool_call", "step_start", "step_end", "delegate".
         user_id:    The user this event belongs to (matches UserContext.user_id).
         turn_id:    Opaque string tying all events in one conversation turn together.
+        persist:    Write to the replay log (default: yes, except TRANSIENT_EVENTS).
         **kwargs:   Arbitrary extra fields included in the JSON payload.
 
     Examples:
@@ -133,7 +154,8 @@ def emit(
     }
 
     # 1. Write to the per-user JSON-lines log
-    _write_event_log(user_id, payload)
+    if persist if persist is not None else event_type not in TRANSIENT_EVENTS:
+        _write_event_log(user_id, payload)
 
     # 2. Push to the WebSocket queue (imported lazily to avoid circular imports)
     try:
@@ -156,15 +178,20 @@ def _write_event_log(user_id: str, payload: Dict[str, Any]) -> None:
         try:
             from core.user_context import web_context, anonymous_context  # type: ignore
             if user_id == "local":
-                log_path = _Path("data/events.jsonl")
+                log_path = data_path("events.jsonl")
             else:
-                log_path = _Path("data") / "users" / user_id / "events.jsonl"
+                log_path = data_path("users", user_id, "events.jsonl")
         except Exception:
-            log_path = _Path("data/events.jsonl")
+            log_path = data_path("events.jsonl")
 
         log_path.parent.mkdir(parents=True, exist_ok=True)
         line = _json.dumps(payload)
         with _log_lock:
+            try:
+                if log_path.stat().st_size > MAX_LOG_BYTES:
+                    log_path.replace(log_path.with_name(log_path.stem + ".1" + log_path.suffix))
+            except FileNotFoundError:
+                pass
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
     except Exception:

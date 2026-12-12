@@ -35,6 +35,7 @@ from core.logger import logger
 from core.user_context import UserContext
 from server.auth import get_current_user
 from server.peter_pool import pool
+from memory.vector_store import MemoryReadError
 
 router = APIRouter(prefix="/api/mind", tags=["mind"])
 
@@ -140,25 +141,76 @@ def _project_3d(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return records
 
 
-def _read_event_log(log_path: Path, last_n: int = 500) -> List[Dict[str, Any]]:
-    """Read the last N events from a JSON-lines log file."""
+def _iter_lines_reverse(log_path: Path, max_bytes: int = 64 * 1024 * 1024, block: int = 64 * 1024):
+    """Yield the lines of a file newest first, reading backwards in blocks
+    (never more than ``max_bytes``), so a long log is not read whole."""
+    with open(log_path, "rb") as f:
+        f.seek(0, 2)
+        pos = f.tell()
+        read = 0
+        tail = b""
+        while pos > 0 and read < max_bytes:
+            n = min(block, pos)
+            pos -= n
+            f.seek(pos)
+            chunk = f.read(n) + tail
+            read += n
+            lines = chunk.split(b"\n")
+            tail = lines[0]
+            for ln in reversed(lines[1:]):
+                if ln.strip():
+                    yield ln.decode("utf-8", errors="replace")
+        if pos == 0 and tail.strip():
+            yield tail.decode("utf-8", errors="replace")
+
+
+def _read_event_log(log_path: Path, last_n: int = 500, types: Optional[set] = None) -> List[Dict[str, Any]]:
+    """The last N events (oldest first), optionally only of the given types."""
     if not log_path.exists():
         return []
     try:
-        lines = log_path.read_text(encoding="utf-8").splitlines()
-        recent = lines[-last_n:]
-        events = []
-        for line in recent:
-            line = line.strip()
-            if line:
-                try:
-                    events.append(json.loads(line))
-                except json.JSONDecodeError:
-                    pass
+        events: List[Dict[str, Any]] = []
+        for line in _iter_lines_reverse(log_path):
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if types and ev.get("type") not in types:
+                continue
+            events.append(ev)
+            if len(events) >= last_n:
+                break
+        events.reverse()
         return events
     except Exception as e:
         logger.warning(f"mind_routes: could not read event log at {log_path}: {e}")
         return []
+
+
+def _read_turn_events(log_path: Path, turn_id: str, limit: int = 500) -> List[Dict[str, Any]]:
+    """Events of one turn, oldest first. Reads backwards and stops at the turn's
+    turn_start, so recent turns cost a few blocks, not the whole log."""
+    if not log_path.exists():
+        return []
+    needle = f'"turn_id": "{turn_id}"'
+    out: List[Dict[str, Any]] = []
+    try:
+        for line in _iter_lines_reverse(log_path):
+            if needle not in line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if ev.get("turn_id") != turn_id:
+                continue
+            out.append(ev)
+            if ev.get("type") == "turn_start" and ev.get("agent") in ("peter", None):
+                break
+    except Exception as e:
+        logger.warning(f"mind_routes: could not read event log at {log_path}: {e}")
+    out.reverse()
+    return out[:limit]
 
 
 # ---------------------------------------------------------------------------
@@ -166,7 +218,7 @@ def _read_event_log(log_path: Path, last_n: int = 500) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 @router.get("/snapshot")
-async def snapshot(view: str = "graph", sources: bool = False, ns: Optional[str] = None,
+def snapshot(view: str = "graph", sources: bool = False, ns: Optional[str] = None,
                    layout: Optional[str] = None,
                    user: UserContext = Depends(get_current_user)) -> Dict[str, Any]:
     """Returns the memory snapshot for the 3-D mind view (graph web or record cloud)."""
@@ -179,7 +231,7 @@ async def snapshot(view: str = "graph", sources: bool = False, ns: Optional[str]
                 from memory.mind_view import graph_snapshot
                 return {"user_id": user.user_id, "view": "graph", **graph_snapshot(cognition, include_sources=sources,
                                                                     layout_mode=layout if layout in ("graph", "tree", "cluster", "semantic") else None)}
-        return await _snapshot_impl(user, ns=ns)
+        return _snapshot_impl(user, ns=ns)
     except Exception as exc:
         tb = traceback.format_exc()
         logger.error(f"[mind/snapshot] 500 error: {exc}\n{tb}")
@@ -188,7 +240,7 @@ async def snapshot(view: str = "graph", sources: bool = False, ns: Optional[str]
         return JSONResponse(status_code=500, content={"error": str(exc), "traceback": tb})
 
 
-async def _snapshot_impl(user: UserContext, ns: Optional[str] = None) -> Dict[str, Any]:
+def _snapshot_impl(user: UserContext, ns: Optional[str] = None) -> Dict[str, Any]:
     peter, _guardrails, _router, _learning = pool.get_or_create(user)
     vector_store = peter.vector
     graph_store  = peter.graph
@@ -199,7 +251,11 @@ async def _snapshot_impl(user: UserContext, ns: Optional[str] = None) -> Dict[st
     for namespace in namespaces:
         if namespace == vector_store.INDEX_NAMESPACE or not vector_store.has_collection(namespace):
             continue
-        for rec in vector_store.get_all_records(namespace):
+        try:
+            ns_records = vector_store.get_all_records(namespace)
+        except MemoryReadError:
+            continue                       # one unreadable store must not fail the whole view
+        for rec in ns_records:
             raw_points.append({
                 "id":         rec["id"],
                 "namespace":  namespace,
@@ -254,17 +310,35 @@ async def _snapshot_impl(user: UserContext, ns: Optional[str] = None) -> Dict[st
 
 
 @router.get("/replay")
-async def replay(
+def replay(
     user: UserContext = Depends(get_current_user),
     last_n: int = 500,
+    types: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Returns the user's recent event log for timeline / replay in the frontend."""
-    events = _read_event_log(user.events_log_path, last_n=last_n)
+    """Returns the user's recent event log for timeline / replay in the frontend.
+
+    ``types`` (comma separated) filters server-side BEFORE the last_n cut, so the
+    growth time-lapse gets the last N *structural* events, not the last N of anything.
+    """
+    last_n = max(1, min(int(last_n), 20000))
+    wanted = {t.strip() for t in types.split(",") if t.strip()} if types else None
+    events = _read_event_log(user.events_log_path, last_n=last_n, types=wanted)
     return {"user_id": user.user_id, "events": events}
 
 
+@router.get("/turn/{turn_id}")
+def turn_events(turn_id: str, user: UserContext = Depends(get_current_user)) -> Dict[str, Any]:
+    """Events of one chat turn, oldest first ("Show how Peter thought").
+
+    Only the user's own log is read, so a turn id from another user returns nothing.
+    """
+    if not turn_id or len(turn_id) > 64:
+        raise HTTPException(status_code=400, detail="Invalid turn id.")
+    return {"turn_id": turn_id, "events": _read_turn_events(user.events_log_path, turn_id)}
+
+
 @router.get("/node/{node_id}")
-async def node(node_id: str, user: UserContext = Depends(get_current_user)) -> Dict[str, Any]:
+def node(node_id: str, user: UserContext = Depends(get_current_user)) -> Dict[str, Any]:
     """Inspection panel: usage, collection records with sources/confidence, edges, curiosity."""
     peter, _g, _r, _l = pool.get_or_create(user)
     cognition = getattr(peter, "cognition", None)
@@ -282,7 +356,7 @@ class PinNodeRequest(BaseModel):
 
 
 @router.post("/node/{node_id}/pin")
-async def pin_node(node_id: str, body: PinNodeRequest, user: UserContext = Depends(get_current_user)) -> Dict[str, Any]:
+def pin_node(node_id: str, body: PinNodeRequest, user: UserContext = Depends(get_current_user)) -> Dict[str, Any]:
     """Pin a node so pruning never removes it (or unpin it)."""
     peter, _g, _r, _l = pool.get_or_create(user)
     if not peter.graph.set_node_fields(node_id, pinned=body.pinned):
@@ -291,7 +365,7 @@ async def pin_node(node_id: str, body: PinNodeRequest, user: UserContext = Depen
 
 
 @router.delete("/node/{node_id}")
-async def forget_node(node_id: str, user: UserContext = Depends(get_current_user)) -> Dict[str, Any]:
+def forget_node(node_id: str, user: UserContext = Depends(get_current_user)) -> Dict[str, Any]:
     """Forget a topic now: the node, its collection, aliases and index vector (pinned nodes are refused)."""
     peter, _g, _r, _l = pool.get_or_create(user)
     cognition = getattr(peter, "cognition", None)
@@ -311,7 +385,7 @@ class SleepRequest(BaseModel):
 
 
 @router.post("/sleep")
-async def sleep_now(body: SleepRequest, user: UserContext = Depends(get_current_user)) -> Dict[str, Any]:
+def sleep_now(body: SleepRequest, user: UserContext = Depends(get_current_user)) -> Dict[str, Any]:
     """Start a sleep cycle for this user in the background (progress arrives as events)."""
     import threading
     from server.idle import idle_tracker

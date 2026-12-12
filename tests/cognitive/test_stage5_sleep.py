@@ -35,7 +35,9 @@ WEDDING = {
 }
 
 TEST_CFG = {
-    "resolver": {"use_llm": False},
+    # These tests check the sleep algorithms on their own: no main subjects (the catch-all
+    # subject would join every topic); tests/cognitive/test_graph_phase1_connected.py covers that
+    "resolver": {"use_llm": False, "link_category": False},
     "sleep": {"abstraction": {"min_similarity": 0.24, "max_similarity": 0.80, "migrate_min_similarity": 0.2}},
 }
 

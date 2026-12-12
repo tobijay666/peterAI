@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 from core.interfaces import ToolResult
+from core.paths import data_path
 
 DEFAULT_READ_ROOT = Path(os.getenv("FS_READ_ROOT", "D:\\" if os.name == "nt" else "/"))
 DEFAULT_WRITE_ROOT = Path(os.getenv("PETER_WORKSPACE", "D:\\Peter_Workspace" if os.name == "nt" else "./workspace"))
@@ -22,7 +23,7 @@ BLOCKED_PATTERNS = [
 
 
 def _audit_log(action: str, path: str, success: bool, extra: str = "") -> None:
-    audit_path = Path("data/fs_audit.log")
+    audit_path = data_path("fs_audit.log")
     audit_path.parent.mkdir(parents=True, exist_ok=True)
     with open(audit_path, "a", encoding="utf-8") as f:
         f.write(f"[{os.getenv('USER', 'user')}] [{action}] [{path}] [success={success}] {extra}\n")

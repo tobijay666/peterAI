@@ -47,6 +47,10 @@ _STOP = {
     "advice", "tips", "tip", "guide", "recommend", "recommendation", "recommendations", "suggest",
     "suggestion", "suggestions", "weigh", "decide", "choose", "learn", "understand", "start", "begin",
     "hi", "hello", "hey", "thanks", "thank", "okay", "yes", "yeah", "sure", "lot", "lots", "bit",
+    # describing words that are never the topic ("easy hobbies", "what is X known for")
+    "easy", "easier", "easiest", "simple", "quick", "quickly", "little", "known", "famous", "while",
+    "away", "remember", "cool", "ok", "morning", "afternoon", "evening", "joke", "jokes", "fun",
+    "interesting", "popular", "common", "top", "into", "onto", "some", "few",
 }
 
 # Words that say WHAT is being asked about a topic, not the topic itself
@@ -94,6 +98,18 @@ class Resolution:
 
 def _norm_token(t: str) -> str:
     return t.lower().replace("\u2019", "'")
+
+
+_CONVERSATION = re.compile(
+    r"\b(who are you|how are you|about (me|you|yourself)|you remember|your memory|you learn|"
+    r"you (know|think|feel)|are you|did you|can you hear|thank(s| you)|good (morning|night|evening))\b",
+    re.IGNORECASE)
+
+
+def _about_the_conversation(query: str) -> bool:
+    """Small talk or a question about Peter / the user / this chat: no topic to learn."""
+    q = (query or "").strip()
+    return len(q.split()) <= 2 or bool(_CONVERSATION.search(q))
 
 
 def heuristic_entities(query: str, max_entities: int = 3) -> List[str]:
@@ -205,8 +221,10 @@ class EntityResolver:
         "Identify what the user's message is about.\n"
         "entities: the 1 to 3 specific things it is about, most important first, written as their full "
         "proper names (a book, film, person, place, organisation, product, technique or subject), e.g. "
-        "'The Picture of Dorian Gray', 'Oscar Wilde', 'henna'. Never question words ('whats'), aspects "
-        "('main storyline', 'summary', 'history'), feelings or generic words ('picture', 'thing').\n"
+        "'The Picture of Dorian Gray', 'Oscar Wilde', 'henna'. A request for information or advice about "
+        "a general subject is about that subject: 'easy hobbies I can start' -> 'hobbies', 'how do I sleep "
+        "better' -> 'sleep'. Never question words ('whats'), aspects ('main storyline', 'summary', "
+        "'history'), feelings or generic words ('picture', 'thing').\n"
         "aspect: what is being asked about the main entity, a few words (e.g. 'plot summary'), or ''.\n"
         "category: the broader field of the main entity in 1-3 words (e.g. 'Victorian literature', "
         "'Sri Lanka financial markets', 'Indian cuisine'), or ''.\n"
@@ -237,6 +255,15 @@ class EntityResolver:
                 if parsed is not None:
                     parsed["entities"] = parsed["entities"][:max_n]
                     parsed["via"] = "llm"
+                    if not parsed["entities"] and not _about_the_conversation(query):
+                        # The model saw no topic (small local models often treat a general
+                        # subject like 'hobbies' as no topic). A real request still has one:
+                        # take the heuristic's, so the question can be learned from
+                        heur = heuristic_entities(query, max_n)
+                        if heur:
+                            parsed["entities"] = heur
+                            parsed["aspect"] = parsed.get("aspect") or heuristic_aspect(query)
+                            parsed["via"] = "llm+heuristic"
                     return parsed
                 logger.warning("EntityResolver: LLM reply had no usable JSON; using heuristic")
             except Exception as e:

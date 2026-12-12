@@ -28,10 +28,13 @@ from core.events import emit
 from core.logger import logger
 from memory.knowledge import KnowledgeStore
 from memory.trust import injection_scan
+from memory.topic_guard import TopicRejected
 from memory.vector_store import BudgetExceeded, CollectionBudget
 
 SearchFn = Callable[[str, int], List[Dict[str, str]]]
-FetchFn = Callable[[str], str]
+# A fetch function returns the page text ('' when unreadable) or a (status, text) pair,
+# status one of ok | blocked | empty | error. It may accept a ``timeout`` keyword.
+FetchFn = Callable[..., Any]
 
 
 @dataclass
@@ -57,9 +60,9 @@ def _default_search(query: str, n: int) -> List[Dict[str, str]]:
     return web_search_results(query, n)
 
 
-def _default_fetch(url: str) -> str:
-    from tools.web_tools import fetch_text
-    return fetch_text(url)
+def _default_fetch(url: str, timeout: float = 8.0) -> Any:
+    from tools.web_tools import fetch_page
+    return fetch_page(url, timeout=timeout)
 
 
 _BULLET = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s*")
@@ -127,15 +130,19 @@ class ResearchPipeline:
 
     def build_queries(self, topic: str, question: str = "", missing: Optional[List[str]] = None,
                       include_topic: bool = True) -> List[str]:
-        """Search queries, most specific first: topic + each aspect, the question, the bare topic."""
+        """Search queries: topic + each aspect, then the bare topic, then the full question.
+
+        The bare topic comes before the user's full sentence: short queries are the ones
+        search engines answer reliably (a long conversational question often returns
+        nothing), and with max_queries = 3 the full question is the one to drop."""
         qs = []
         for m in missing or []:
             if m and m.lower() != topic.lower():
                 qs.append(f"{topic} {m}")
-        if question and question.strip().lower() != topic.lower():
-            qs.append(question.strip()[:200])
         if include_topic:
             qs.append(topic)
+        if question and question.strip().lower() != topic.lower():
+            qs.append(question.strip()[:200])
         seen, out = set(), []
         for q in qs:
             if q.lower() not in seen:
@@ -143,14 +150,15 @@ class ResearchPipeline:
                 out.append(q)
         return out[: int(self.cfg["max_queries"])]
 
-    def pick_pages(self, results: List[Dict[str, str]], topic: str = "") -> List[Dict[str, str]]:
-        """Relevant pages from distinct domains, best match first, up to max_pages.
+    def pick_pages(self, results: List[Dict[str, str]], topic: str = "",
+                   limit: Optional[int] = None) -> List[Dict[str, str]]:
+        """Relevant pages from distinct domains, best match first, up to ``limit`` (max_pages).
 
         A result is dropped when it is a site's home page, an image/stock/social site,
         or its title, snippet and URL together mention too few of the topic's words
         (e.g. Pixabay for 'The Picture of Dorian Gray').
         """
-        max_pages = int(self.cfg["max_pages"])
+        max_pages = int(limit if limit is not None else self.cfg["max_pages"])
         kws = keywords(topic)
         need = float(self.cfg.get("min_result_relevance", 0.5))
         scored = []
@@ -180,6 +188,22 @@ class ResearchPipeline:
             if len(chosen) >= max_pages:
                 break
         return chosen
+
+    def _fetch(self, url: str, timeout: float) -> "tuple[str, str]":
+        """(status, text) from the fetch function, whatever shape it returns."""
+        try:
+            try:
+                res = self.fetch_fn(url, timeout=timeout)
+            except TypeError:                 # fetch functions without a timeout parameter
+                res = self.fetch_fn(url)
+        except Exception as e:
+            logger.info(f"ResearchPipeline: fetch {url} failed: {e}")
+            return "error", ""
+        if isinstance(res, tuple) and len(res) == 2:
+            status, text = str(res[0]), str(res[1] or "")
+            return (status if text or status != "ok" else "empty"), (text if status == "ok" else "")
+        text = str(res or "").strip()
+        return ("ok", text) if text else ("empty", "")
 
     def extract_claims(self, topic: str, text: str, question: str = "") -> List[str]:
         n = int(self.cfg["max_claims_per_page"])
@@ -290,7 +314,8 @@ class ResearchPipeline:
 
     def research(self, topic: str, question: str = "", missing_aspects: Optional[List[str]] = None,
                  turn_id: str = "", budget: Optional[CollectionBudget] = None,
-                 target_node: Optional[Dict[str, Any]] = None, include_topic: bool = True) -> ResearchOutcome:
+                 target_node: Optional[Dict[str, Any]] = None, include_topic: bool = True,
+                 extra_urls: Optional[List[str]] = None) -> ResearchOutcome:
         out = ResearchOutcome(topic=topic)
         start = self._monotonic()
         deadline = start + float(self.cfg["max_seconds"])
@@ -300,6 +325,9 @@ class ResearchPipeline:
         if node is None:
             try:
                 node, out.created_node = self.knowledge.ensure_node(topic, budget=budget, turn_id=turn_id)
+            except TopicRejected as e:
+                out.errors.append(str(e))               # never research abuse or instructions
+                return out
             except BudgetExceeded:
                 node = self._nearest_existing(topic)
                 if node is None:
@@ -311,37 +339,52 @@ class ResearchPipeline:
         queries = self.build_queries(topic, question, missing_aspects, include_topic=include_topic)
         emit("research_start", user_id=self.user_id, turn_id=turn_id, topic=topic, node_id=node["id"], queries=queries)
 
-        results: List[Dict[str, str]] = []
+        max_pages = int(self.cfg["max_pages"])
+        # Pages someone already found for this topic (e.g. the Researcher agent's citations) come first
+        results: List[Dict[str, str]] = [{"url": u, "title": domain_of(u), "snippet": "", "given": "1"}
+                                         for u in (extra_urls or []) if isinstance(u, str) and u.startswith("http")]
+        # Searching may only use part of the budget, so a slow search engine can't leave
+        # no time to read pages (the cause of "no main node" on 2026-11-25)
+        search_deadline = start + float(self.cfg["max_seconds"]) * float(self.cfg.get("search_share", 0.4))
         for q in queries:
-            if self._monotonic() > deadline:
-                out.errors.append("time budget reached during search")
+            if self._monotonic() > search_deadline:
+                out.errors.append("search time budget reached")
                 break
+            if len(self.pick_pages(results, topic, limit=max_pages * 2)) >= max_pages * 2:
+                break                          # enough good candidates already
             try:
-                results.extend(self.search_fn(q, int(self.cfg["max_pages"]) * 2) or [])
+                results.extend(self.search_fn(q, max_pages * 2) or [])
             except Exception as e:
                 out.errors.append(f"search '{q}': {e}")
-        pages = self.pick_pages(results, topic)
+        given = [r for r in results if r.get("given")]
+        searched = [r for r in results if not r.get("given")]
+        candidates = given[:max_pages] + [r for r in self.pick_pages(searched, topic, limit=max_pages * 2)
+                                          if r["url"] not in {g["url"] for g in given}]
         page_kws = keywords(topic)
         page_need = float(self.cfg.get("min_page_relevance", 0.5))
+        per_page = float(self.cfg.get("fetch_timeout", 8))
 
         items: List[Dict[str, Any]] = []
-        for page in pages:
-            if self._monotonic() > deadline:
+        for page in candidates:
+            if out.pages_fetched >= max_pages:
+                break
+            left = deadline - self._monotonic()
+            if left <= 1.0:
                 out.errors.append("time budget reached during fetch")
                 break
             url = page["url"]
-            try:
-                text = self.fetch_fn(url) or ""
-            except Exception as e:
-                text = ""
-                out.errors.append(f"fetch {url}: {e}")
-            if not text:
-                text = page.get("snippet", "")
-            if text and relevance(text[:20000], page_kws) < page_need:
-                text = ""          # the page does not talk about the topic
-                status = "off_topic"
-            else:
-                status = "ok" if text else "empty"
+            status, text = self._fetch(url, timeout=min(per_page, left))
+            if status == "ok" and relevance(text[:20000], page_kws) < page_need:
+                status, text = "off_topic", ""      # a readable page that is about something else
+            elif status != "ok":
+                # Unreadable (bot wall, error, nothing extractable) says nothing about the topic.
+                # Use the search snippet instead when it is itself on topic; else try the next result.
+                snippet = (page.get("snippet") or "").strip()
+                about = " ".join([page.get("title", ""), snippet, url.replace("-", " ").replace("_", " ")])
+                if len(snippet) >= 40 and relevance(about, page_kws) >= page_need:
+                    status, text = "snippet", snippet
+                else:
+                    text = ""
             emit("research_step", user_id=self.user_id, turn_id=turn_id, topic=topic, node_id=node["id"], url=url, status=status)
             if not text:
                 continue
@@ -365,17 +408,23 @@ class ResearchPipeline:
             return out
 
         now = self.knowledge._clock.now()
-        merged = self._against_existing(node, merged, out)
-        for g in merged:
-            first = g["sources"][0]
-            meta = {
-                "source_url": first["url"], "source_title": first["title"],
-                "sources": json.dumps(g["sources"])[:4000], "domains": len(g["domains"]),
-                "confidence": g["confidence"], "trust": g["trust"], "retrieved_at": float(now),
-                "topic": topic, "kind": "claim",
-            }
-            self.knowledge.add_record(node, g["text"], meta, embedding=g["embedding"])
-            out.records_stored += 1
+        # Compare with what is stored and write in one step: a parallel research run on the same
+        # topic (chat + sleep) must not store the same claims twice
+        with self.knowledge.vector.write_lock:
+            merged = self._against_existing(node, merged, out)
+            for g in merged:
+                first = g["sources"][0]
+                meta = {
+                    "source_url": first["url"], "source_title": first["title"],
+                    "sources": json.dumps(g["sources"])[:4000], "domains": len(g["domains"]),
+                    "confidence": g["confidence"], "trust": g["trust"], "retrieved_at": float(now),
+                    "topic": topic, "kind": "claim",
+                }
+                self.knowledge.add_record(node, g["text"], meta, embedding=g["embedding"])
+                out.records_stored += 1
+                # live: the topic fills fact by fact in the mind view (also in the turn replay)
+                emit("fact_stored", user_id=self.user_id, turn_id=turn_id, node_id=node["id"], topic=topic,
+                     n=out.records_stored, text=g["text"][:140], source=first["url"])
         # Source nodes, linked 'cites'
         seen = set()
         for g in merged:

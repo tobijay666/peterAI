@@ -2,67 +2,181 @@
 
 import urllib.parse
 import xml.etree.ElementTree as ET
-from typing import Dict, List
+import html as _html
+import re
+from typing import Dict, List, Tuple
 import requests
 from core.interfaces import ToolResult
 from core.logger import logger
 
 
-def web_search(query: str, max_results: int = 5) -> ToolResult:
-    """Performs web search using DuckDuckGo HTML search."""
+def _ddg_api(query: str, max_results: int) -> List[Dict[str, str]]:
     try:
-        try:
-            from ddgs import DDGS  # maintained successor of duckduckgo_search
-        except ImportError:
-            from duckduckgo_search import DDGS
+        from ddgs import DDGS  # maintained successor of duckduckgo_search
+    except ImportError:
+        from duckduckgo_search import DDGS
+    with DDGS(timeout=8) as ddgs:
+        raw = list(ddgs.text(query, max_results=max_results))
+    out = []
+    for r in raw:
+        url = r.get("href", r.get("link", ""))
+        if url:
+            out.append({"title": r.get("title", "Untitled"), "url": url,
+                        "snippet": r.get("body", r.get("snippet", ""))})
+    return out
 
-        with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=max_results))
 
-        if not results:
-            return ToolResult(success=True, output=f"No web results found for query '{query}'.")
+_DDG_RESULT = re.compile(
+    r'<a[^>]+class="result__a"[^>]+href="(?P<href>[^"]+)"[^>]*>(?P<title>.*?)</a>'
+    r'(?:.*?<a[^>]+class="result__snippet"[^>]*>(?P<snippet>.*?)</a>)?', re.S)
 
-        formatted = []
-        for r in results:
-            title = r.get("title", "Untitled")
-            href = r.get("href", r.get("link", ""))
-            body = r.get("body", r.get("snippet", ""))
-            formatted.append(f"Title: {title}\nURL: {href}\nSnippet: {body}\n")
 
-        return ToolResult(success=True, output="\n---\n".join(formatted))
+def _ddg_html(query: str, max_results: int) -> List[Dict[str, str]]:
+    """DuckDuckGo's plain HTML endpoint, parsed into real results (the API's fallback)."""
+    res = requests.get("https://html.duckduckgo.com/html/", params={"q": query}, headers=_HEADERS, timeout=10)
+    if res.status_code != 200:
+        return []
+    out: List[Dict[str, str]] = []
+    for m in _DDG_RESULT.finditer(res.text):
+        href = _html.unescape(m.group("href"))
+        if "uddg=" in href:   # redirect link: //duckduckgo.com/l/?uddg=<real url>
+            href = urllib.parse.unquote(urllib.parse.parse_qs(urllib.parse.urlparse(href).query).get("uddg", [""])[0])
+        if not href.startswith("http"):
+            continue
+        strip = lambda x: _html.unescape(re.sub(r"<[^>]+>", "", x or "")).strip()
+        out.append({"title": strip(m.group("title")) or "Untitled", "url": href, "snippet": strip(m.group("snippet"))})
+        if len(out) >= max_results:
+            break
+    return out
+
+
+def _wikipedia(query: str, max_results: int) -> List[Dict[str, str]]:
+    """Wikipedia's own search API: keyless and dependable, the last resort when the general
+    search engines fail or rate-limit (research must not come back empty because of that)."""
+    res = requests.get("https://en.wikipedia.org/w/api.php",
+                       params={"action": "query", "list": "search", "srsearch": query, "format": "json",
+                               "srlimit": max(1, min(int(max_results), 10)), "utf8": 1},
+                       headers=_HEADERS, timeout=8)
+    if res.status_code != 200:
+        return []
+    out: List[Dict[str, str]] = []
+    for hit in (res.json().get("query", {}) or {}).get("search", []) or []:
+        title = str(hit.get("title") or "").strip()
+        if not title:
+            continue
+        snippet = _html.unescape(re.sub(r"<[^>]+>", "", hit.get("snippet") or "")).strip()
+        out.append({"title": f"{title} - Wikipedia",
+                    "url": "https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_")),
+                    "snippet": snippet})
+    return out
+
+
+def search_results(query: str, max_results: int = 5) -> List[Dict[str, str]]:
+    """Structured results: the DuckDuckGo API, then its HTML page, then Wikipedia's search.
+    Never raises; returns [] only when all three fail."""
+    try:
+        res = _ddg_api(query, max_results)
+        if res:
+            return res
+        logger.info(f"DuckDuckGo API returned nothing for '{query}'; trying the HTML endpoint.")
     except Exception as e:
-        logger.warning(f"DuckDuckGo search failed ({e}). Falling back to HTML scraping endpoint.")
-        try:
-            url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
-            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-            res = requests.get(url, headers=headers, timeout=10)
-            if res.status_code == 200:
-                return ToolResult(
-                    success=True, output=f"Web search completed for '{query}'. HTML response length: {len(res.text)}"
-                )
-        except Exception as ex:
-            return ToolResult(success=False, output="", error=f"Web search failed: {ex}")
+        logger.warning(f"DuckDuckGo API search failed ({e}); trying the HTML endpoint.")
+    try:
+        res = _ddg_html(query, max_results)
+        if res:
+            return res
+        logger.info(f"DuckDuckGo HTML returned nothing for '{query}'; trying Wikipedia.")
+    except Exception as e:
+        logger.warning(f"DuckDuckGo HTML search failed for '{query}': {e}; trying Wikipedia.")
+    try:
+        return _wikipedia(query, max_results)
+    except Exception as e:
+        logger.warning(f"Wikipedia search failed for '{query}': {e}")
+        return []
 
-        return ToolResult(success=False, output="", error=str(e))
+
+def web_search(query: str, max_results: int = 5) -> ToolResult:
+    """Performs a DuckDuckGo web search (API first, HTML endpoint as fallback)."""
+    results = search_results(query, max_results)
+    if not results:
+        # Say plainly that nothing came back, so the agent stops re-searching the same thing
+        return ToolResult(success=True, output=(
+            f"No web results found for '{query}' (the search service may be rate-limiting). "
+            "Do not repeat near-identical searches; answer from what you already have or try one clearly different query."))
+    formatted = [f"Title: {r['title']}\nURL: {r['url']}\nSnippet: {r['snippet']}\n" for r in results]
+    return ToolResult(success=True, output="\n---\n".join(formatted))
+
+
+# A browser-like User-Agent: many sites refuse the default python-requests one outright.
+_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+_HEADERS = {"User-Agent": _UA, "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-GB,en;q=0.9"}
+FETCH_TIMEOUT_S = 8.0          # hard cap per page; trafilatura's own download waited up to 30 s
+MAX_PAGE_BYTES = 3_000_000
+# Bot walls and error pages that come back as HTTP 200 but contain no article
+_BLOCK_MARKERS = ("just a moment...", "attention required! | cloudflare", "enable javascript and cookies",
+                  "verify you are human", "access denied", "are you a robot", "captcha",
+                  "request unsuccessful. incapsula", "please turn javascript on")
+
+
+def fetch_page(url: str, timeout: float = FETCH_TIMEOUT_S) -> Tuple[str, str]:
+    """Download and extract a page's main text.
+
+    Returns ``(status, text)``: ``ok`` with the article text, or ``blocked`` (HTTP
+    error, bot wall, not HTML), ``empty`` (no article text could be extracted) or
+    ``error`` (network failure) with ``""``. Raw HTML is never returned as text.
+    The whole download is bounded by ``timeout`` seconds.
+    """
+    import time as _time
+    timeout = max(1.0, float(timeout))
+    try:
+        start = _time.monotonic()
+        with requests.get(url, headers=_HEADERS, timeout=(min(4.0, timeout), timeout),
+                          stream=True, allow_redirects=True) as res:
+            if res.status_code >= 400:
+                return "blocked", ""
+            ctype = (res.headers.get("Content-Type") or "").lower()
+            if ctype and "html" not in ctype and "text/plain" not in ctype:
+                return "blocked", ""
+            chunks, size = [], 0
+            for chunk in res.iter_content(65536):
+                chunks.append(chunk)
+                size += len(chunk)
+                if size > MAX_PAGE_BYTES or _time.monotonic() - start > timeout:
+                    break
+            raw = b"".join(chunks)
+            html = raw.decode(res.encoding or res.apparent_encoding or "utf-8", errors="replace")
+    except Exception as e:
+        logger.info(f"fetch_page failed for {url}: {e}")
+        return "error", ""
+    # A bot wall: the marker is in the page title, or the page is tiny and mostly the marker.
+    # (Checked narrowly so an article that merely mentions "access denied" is not refused.)
+    tm = re.search(r"<title[^>]*>(.*?)</title>", html[:20000], re.I | re.S)
+    title = (tm.group(1) if tm else "").strip().lower()
+    if any(m in title for m in _BLOCK_MARKERS) or (len(html) < 30_000 and any(m in html.lower() for m in _BLOCK_MARKERS)):
+        return "blocked", ""
+    try:
+        import trafilatura
+        text = trafilatura.extract(html, url=url, include_comments=False) or ""
+    except Exception as e:
+        logger.info(f"extract failed for {url}: {e}")
+        text = ""
+    text = text.strip()
+    if len(text) < 200:
+        return "empty", ""
+    return "ok", text
 
 
 def fetch_url(url: str) -> ToolResult:
-    """Fetches main article content from a web page using trafilatura."""
-    try:
-        import trafilatura
-
-        downloaded = trafilatura.fetch_url(url)
-        if not downloaded:
-            res = requests.get(url, timeout=10)
-            downloaded = res.text
-
-        extracted = trafilatura.extract(downloaded)
-        if not extracted:
-            extracted = downloaded[:5000]
-
-        return ToolResult(success=True, output=extracted or "No content extracted.")
-    except Exception as e:
-        return ToolResult(success=False, output="", error=f"Failed to fetch URL '{url}': {e}")
+    """Fetches main article content from a web page (agent tool)."""
+    status, text = fetch_page(url)
+    if status == "ok":
+        return ToolResult(success=True, output=text)
+    reason = {"blocked": "the site blocked automated access or returned an error",
+              "empty": "no article text could be extracted",
+              "error": "the page could not be downloaded"}.get(status, status)
+    return ToolResult(success=False, output="", error=f"Failed to fetch URL '{url}': {reason}.")
 
 
 def _query_arxiv(query: str, max_results: int) -> List[str]:
@@ -138,31 +252,10 @@ def scholarly_search(query: str, max_results: int = 5) -> ToolResult:
 
 def web_search_results(query: str, max_results: int = 5) -> List[Dict[str, str]]:
     """Structured web search for the research pipeline: [{"title", "url", "snippet"}].
-
-    Same DuckDuckGo backend as web_search(), but returns data instead of
-    preformatted text. Never raises; returns [] on failure.
-    """
-    try:
-        try:
-            from ddgs import DDGS  # maintained successor of duckduckgo_search
-        except ImportError:
-            from duckduckgo_search import DDGS
-
-        with DDGS() as ddgs:
-            raw = list(ddgs.text(query, max_results=max_results))
-        out = []
-        for r in raw:
-            url = r.get("href", r.get("link", ""))
-            if url:
-                out.append({"title": r.get("title", "Untitled"), "url": url,
-                            "snippet": r.get("body", r.get("snippet", ""))})
-        return out
-    except Exception as e:
-        logger.warning(f"web_search_results failed for '{query}': {e}")
-        return []
+    Never raises; returns [] on failure."""
+    return search_results(query, max_results)
 
 
-def fetch_text(url: str) -> str:
+def fetch_text(url: str, timeout: float = FETCH_TIMEOUT_S) -> str:
     """Plain-text page content for the research pipeline ('' on failure)."""
-    res = fetch_url(url)
-    return res.output if res.success else ""
+    return fetch_page(url, timeout=timeout)[1]

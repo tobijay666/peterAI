@@ -27,9 +27,13 @@ export class EventPlayer {
 
   stop(): void { this.stopped = true; this.queue = []; }
 
+  resume(): void { this.stopped = false; }
+
+  /** The view must keep up with Peter: the more events are waiting, the shorter each
+   *  animation's hold, so what is drawn is what is happening now, not a replay a minute late. */
   private speed(): number {
     const n = this.queue.length;
-    return n > 120 ? 0.2 : n > 50 ? 0.5 : n > 15 ? 0.8 : 1;
+    return n > 60 ? 0 : n > 20 ? 0.15 : n > 8 ? 0.35 : n > 3 ? 0.6 : 1;
   }
 
   private async drain(): Promise<void> {
@@ -38,7 +42,7 @@ export class EventPlayer {
       const ev = this.queue.shift()!;
       let ms = 0;
       try { ms = Number(this.handle(ev) ?? 0); } catch (e) { console.warn('[Mind] event handler failed', ev.type, e); }
-      const wait = ms * this.speed();
+      const wait = Math.min(ms, 700) * this.speed();
       if (wait > 0) await new Promise(r => setTimeout(r, wait));
     }
     this.busy = false;

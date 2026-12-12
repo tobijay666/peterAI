@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from core.logger import logger
 from core.clock import Clock, SystemClock
+from core.paths import data_path
 
 VALID_NODE_KINDS = {
     "task", "agent", "artifact", "skill", "finding", "episode", "semantic",
@@ -73,7 +74,7 @@ class _ClosingConnection(sqlite3.Connection):
 class GraphMemory:
     """Manages relationship nodes and edges in SQLite with WAL mode."""
 
-    def __init__(self, database_path: str = "data/peter_graph.db", clock: Optional[Clock] = None,
+    def __init__(self, database_path: str = str(data_path("peter_graph.db")), clock: Optional[Clock] = None,
                  user_id: str = "local"):
         self.db_path = Path(database_path)
         self._clock = clock or SystemClock()
@@ -133,6 +134,7 @@ class GraphMemory:
             self._migrate_to_v2(conn)
             self._migrate_to_v3(conn)
             self._migrate_vectors(conn)
+            self._migrate_unique_edges(conn)
             conn.commit()
         logger.info(f"GraphMemory initialized at {self.db_path}")
 
@@ -196,6 +198,20 @@ class GraphMemory:
         if version < 3:
             conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (?, ?)", (3, self._clock.now()))
 
+    def _migrate_unique_edges(self, conn: sqlite3.Connection) -> None:
+        """One edge per (src, dst, relation). Older graphs could hold the same edge several
+        times (GraphMemory.link never checked); keep the oldest, then enforce it."""
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='ux_edges_triple';").fetchone()
+        if exists:
+            return
+        cur = conn.execute(
+            """DELETE FROM edges WHERE rowid NOT IN
+                   (SELECT MIN(rowid) FROM edges GROUP BY src, dst, relation);""")
+        if cur.rowcount:
+            logger.info(f"GraphMemory: removed {cur.rowcount} duplicate edges")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_edges_triple ON edges(src, dst, relation);")
+
     def _migrate_vectors(self, conn: sqlite3.Connection) -> None:
         """Vector-grounded graph (idempotent, additive):
         node_vectors  one vector per topic node (its collection centroid, or its label while the
@@ -243,6 +259,8 @@ class GraphMemory:
             return r["value"] if r else None
 
     def set_meta(self, key: str, value: Optional[str]) -> None:
+        if getattr(self, "retired", False):
+            return
         with self._get_connection() as conn:
             if value is None:
                 conn.execute("DELETE FROM graph_meta WHERE key = ?;", (key,))
@@ -412,7 +430,10 @@ class GraphMemory:
         ``data``, ``importance`` and ``pinned`` are only changed on an existing node when
         passed explicitly (not None): a plain re-upsert never wipes a subject's role, a
         pinned flag or a learned importance. New nodes default to {} / 0.5 / False.
+        Nothing is written once this store is retired (the memory was reset).
         """
+        if getattr(self, "retired", False):
+            return node_id
         if kind not in VALID_NODE_KINDS:
             logger.warning(f"GraphMemory.upsert_node: Unknown node kind '{kind}'.")
         now = self._clock.now()
@@ -447,6 +468,8 @@ class GraphMemory:
         relation: str,
         data: Optional[Dict[str, Any]] = None,
     ) -> str:
+        if getattr(self, "retired", False):
+            return ""
         if relation not in VALID_RELATIONS:
             logger.warning(f"GraphMemory.link: Unknown relation '{relation}'.")
         edge_id = str(uuid.uuid4())
@@ -454,20 +477,24 @@ class GraphMemory:
         data_str = json.dumps(data) if data else "{}"
 
         with self._get_connection() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
-                INSERT INTO edges (id, src, dst, relation, data, created_at)
+                INSERT OR IGNORE INTO edges (id, src, dst, relation, data, created_at)
                 VALUES (?, ?, ?, ?, ?, ?);
                 """,
                 (edge_id, src_id, dst_id, relation, data_str, now),
             )
+            if cur.rowcount == 0:      # the same edge exists already: return it, never a second one
+                row = conn.execute("SELECT id FROM edges WHERE src = ? AND dst = ? AND relation = ?;",
+                                   (src_id, dst_id, relation)).fetchone()
+                edge_id = row["id"]
             conn.commit()
         return edge_id
 
     def link_many(self, triples: List[Tuple[str, str, str, Optional[Dict[str, Any]]]]) -> List[str]:
         """Insert many edges in ONE transaction (bulk sleep work; the caller has already
         deduped and validated). Returns the new edge ids in order."""
-        if not triples:
+        if not triples or getattr(self, "retired", False):
             return []
         now = self._clock.now()
         rows, ids = [], []
@@ -477,10 +504,16 @@ class GraphMemory:
             rows.append((eid, src_id, dst_id, relation, json.dumps(data) if data else "{}", now))
         with self._get_connection() as conn:
             conn.executemany(
-                "INSERT INTO edges (id, src, dst, relation, data, created_at) VALUES (?, ?, ?, ?, ?, ?);", rows
+                "INSERT OR IGNORE INTO edges (id, src, dst, relation, data, created_at) VALUES (?, ?, ?, ?, ?, ?);", rows
             )
+            # an edge that already existed keeps its id: report that one
+            out = []
+            for eid, (src_id, dst_id, relation, _d) in zip(ids, triples):
+                row = conn.execute("SELECT id FROM edges WHERE src = ? AND dst = ? AND relation = ?;",
+                                   (src_id, dst_id, relation)).fetchone()
+                out.append(row["id"] if row else eid)
             conn.commit()
-        return ids
+        return out
 
     def neighbors(self, node_id: str, max_depth: int = 2) -> List[Dict[str, Any]]:
         """Returns direct and n-hop connected graph neighbors (deduped by edge_id)."""
@@ -677,9 +710,11 @@ class GraphMemory:
                 if not ids:
                     return []
                 marks = ",".join("?" for _ in ids)
+                # "+dst" keeps SQLite from probing the (src, dst, relation) unique index for every
+                # src x dst pair (4M lookups for a 2000-node view); src uses its own index instead
                 rows = conn.execute(
                     f"SELECT id, src, dst, relation, data, created_at FROM edges "
-                    f"WHERE src IN ({marks}) AND dst IN ({marks});",
+                    f"WHERE src IN ({marks}) AND +dst IN ({marks});",
                     (*ids, *ids),
                 ).fetchall()
             return [

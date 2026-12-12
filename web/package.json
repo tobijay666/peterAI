@@ -1,20 +1,30 @@
 {
   "name": "peter-ai-web",
   "version": "0.1.0",
-  "description": "Peter AI – web console with live 3-D mind view",
+  "description": "Peter AI \u2013 web console with live 3-D mind view",
   "private": true,
   "scripts": {
+    "predev": "node scripts/copy-vad-assets.mjs",
     "dev": "vite --port 5173",
+    "prebuild": "node scripts/copy-vad-assets.mjs",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:unit": "node scripts/run-unit-tests.mjs"
   },
   "dependencies": {
+    "@fontsource/inter": "^5.3.0",
+    "@fontsource/jetbrains-mono": "^5.3.0",
+    "@ricky0123/vad-web": "^0.0.31",
     "d3": "^7.9.0",
+    "dompurify": "^3.4.17",
+    "markdown-it": "^15.0.3",
+    "onnxruntime-web": "^1.31.1",
     "three": "^0.166.1"
   },
   "devDependencies": {
     "@types/d3": "^7.4.3",
+    "@types/markdown-it": "^14.2.0",
     "@types/three": "^0.166.0",
     "typescript": "^5.4.0",
     "vite": "^5.2.0"

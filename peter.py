@@ -24,13 +24,14 @@ from agents.voice import VoiceAgent
 from core.guardrails import GuardrailManager
 from core.interfaces import ToolResult
 from core.logger import logger, setup_logger
+from core.paths import data_path
 from engine.loop import REPLEngine
 from engine.task_queue import TaskQueue, TaskWorkerPool
 from llm.router import LLMRouter
 from memory.eviction import EvictionScheduler
 from memory.graph_store import GraphMemory
 from memory.vector_store import VectorMemory
-from tools import fs_tools, git_tools, web_tools
+from tools import code_tools, fs_tools, git_tools, web_tools
 from tools.memory_tools import init_memory_tools, register_memory_tools
 from tools.registry import ToolRegistry
 from tts.service import TTSService
@@ -56,8 +57,8 @@ def bootstrap_system():
     guardrails = GuardrailManager("config/guardrails.json")
 
     # 2. Memory Stores
-    vector_store = VectorMemory(persist_directory="data/chroma", embedding_model="all-MiniLM-L6-v2")
-    graph_store = GraphMemory(database_path="data/peter_graph.db")
+    vector_store = VectorMemory(persist_directory=str(data_path("chroma")), embedding_model="all-MiniLM-L6-v2")
+    graph_store = GraphMemory(database_path=str(data_path("peter_graph.db")))
     mem_tools = init_memory_tools(vector_store, graph_store)
 
     # 3. LLM Router
@@ -317,6 +318,40 @@ def bootstrap_system():
         },
     )
 
+    # Code execution tools (CLI only: the web bootstrap must never run code on the server)
+    registry.register(
+        "run_python_snippet",
+        code_tools.run_python_snippet,
+        {
+            "name": "run_python_snippet",
+            "description": "Executes a Python code snippet in the workspace and returns stdout/stderr. Use for calculations, data processing, and scripting tasks.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "Python source code to execute."},
+                    "cwd": {"type": "string", "description": "Working directory (must be within workspace). Optional."},
+                },
+                "required": ["code"],
+            },
+        },
+    )
+    registry.register(
+        "run_shell_command",
+        code_tools.run_shell_command,
+        {
+            "name": "run_shell_command",
+            "description": "Runs a shell/PowerShell command in the workspace and returns output. Use for file operations, running scripts, and system tasks.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Shell command to execute."},
+                    "cwd": {"type": "string", "description": "Working directory (must be within workspace). Optional."},
+                },
+                "required": ["command"],
+            },
+        },
+    )
+
     # 6. Instantiate Specialist Fleet
     specialists = {
         "researcher": ResearcherAgent(router, vector_store, graph_store, guardrails, registry),
@@ -334,6 +369,7 @@ def bootstrap_system():
     from memory.recall import ContextBuilder
     cognition = build_cognition(vector_store, graph_store, router, guardrails, async_research=False)
     mem_tools.knowledge = cognition.knowledge
+    mem_tools.cognition = cognition
     peter.cognition = cognition
     peter._context_builder = ContextBuilder(vector_store, graph_store, cognition=cognition)
 
@@ -436,7 +472,8 @@ def bootstrap_for_user(user_ctx):
              "required": ["query"]}},
     )
     register_memory_tools(registry, mem_tools,
-                          ["memory_recall", "memory_store", "memory_pin", "graph_link", "graph_query"])
+                          ["memory_recall", "memory_store", "memory_forget", "memory_pin", "graph_link", "graph_query",
+                           "memory_explore"])
 
     def tts_speak(text: str) -> ToolResult:
         tts_service.speak(text)
@@ -460,17 +497,19 @@ def bootstrap_for_user(user_ctx):
     # Peter orchestrator with a customised greeting
     peter = PeterAgent(router, vector_store, graph_store, guardrails, registry, specialists=specialists)
     # Override the system prompt to address the user by their display name
-    peter.system_prompt = peter.system_prompt.replace(
-        "You are Peter, the AI assistant for Sir Anton.",
-        f"You are Peter, the AI assistant for {user_ctx.display_name}.",
-    )
+    peter.set_user_name(user_ctx.display_name)
 
     # Phase 3: wire ContextBuilder into all agents (automatic recall before every task)
     # Cognitive memory: graph-indexed recall, on-demand research, curiosity queue.
     from memory.recall import ContextBuilder
     cognition = build_cognition(vector_store, graph_store, router, guardrails, async_research=False)
     mem_tools.knowledge = cognition.knowledge
+    mem_tools.cognition = cognition
     peter.cognition = cognition
+    # Mend memories made before 'everything reaches Peter' (floating topics and questions).
+    # In the background: it may ask the LLM to name a subject, and sign-in must not wait.
+    import threading as _threading
+    _threading.Thread(target=cognition.connect, daemon=True, name="ConnectMemory").start()
     cb = ContextBuilder(vector_store, graph_store, cognition=cognition)
     peter._context_builder = cb
     peter._user_id = user_ctx.user_id
@@ -485,9 +524,9 @@ def bootstrap_for_user(user_ctx):
     peter.set_task_queue(task_queue)
     worker_pool.start()
 
-    # Eviction scheduler
+    # Eviction runs in the nightly evolution cycle, after consolidation (FR-14.5). No thread
+    # here: it used to evict at every bootstrap, before anything had been consolidated.
     eviction_scheduler = EvictionScheduler(vector_store, graph_store)
-    eviction_scheduler.start()
 
     logger.info(f"[web] Peter ready for user '{user_ctx.user_id}'.")
     return peter, tts_service, guardrails, eviction_scheduler, worker_pool, router

@@ -13,7 +13,7 @@ Values interpolate inside each tier so size changes smoothly.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from core.cognition_config import cognition_config
 
@@ -34,6 +34,44 @@ def tier_for(percentile: float, status: str = "active", cfg: Optional[Dict[str, 
     if percentile < v["tiers"]["low_percentile"]:
         return "low"
     return "moderate"
+
+
+def display_percentile(percentile: Optional[float], n_ranked: int, age_days: Optional[float] = None) -> float:
+    """The percentile a node is DRAWN at (pruning keeps using the raw one).
+
+    * Ranks come from tolerant_percentiles: near-equal usage shares one rank (of two
+      equally used topics one was drawn at 0 - fading - and the other at 1).
+    * A node made in the last three days is drawn at least moderate: new knowledge shows.
+    """
+    p = 0.5 if percentile is None else float(percentile)
+    if int(n_ranked) <= 1:
+        p = 0.5
+    if age_days is not None and age_days < 3.0:
+        p = max(p, 0.5)
+    return max(0.0, min(1.0, p))
+
+
+def tolerant_percentiles(scores: Dict[str, float], rel: float = 0.02) -> Dict[str, float]:
+    """Mid-rank percentiles where scores within ``rel`` (relative) of the previous one count
+    as one level: 0.6929 and 0.6930 are the same usage, not the bottom and the top. O(n log n)."""
+    n = len(scores)
+    if n <= 1:
+        return {k: 0.5 for k in scores}
+    items = sorted(scores.items(), key=lambda kv: kv[1])
+    groups: List[List[str]] = []
+    prev: Optional[float] = None
+    for k, v in items:
+        if prev is None or abs(v - prev) > rel * max(abs(v), abs(prev), 1e-9):
+            groups.append([])
+        groups[-1].append(k)
+        prev = v
+    out: Dict[str, float] = {}
+    below = 0
+    for g in groups:
+        for k in g:
+            out[k] = (below + 0.5 * (len(g) - 1)) / (n - 1)
+        below += len(g)
+    return out
 
 
 def visual_style(percentile: float, status: str = "active",

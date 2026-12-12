@@ -37,6 +37,7 @@ def stores(tmp_path, clock):
     graph = GraphMemory(database_path=str(tmp_path / "graph.db"), clock=clock, user_id="u-test")
     yield vector, graph
     graph.close()
+    vector.close()   # release Chroma's files (Windows cannot delete open files)
 
 
 @pytest.fixture

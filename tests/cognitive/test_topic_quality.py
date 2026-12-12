@@ -200,7 +200,11 @@ def test_the_question_creates_the_right_nodes_and_logical_links(stores, tmp_path
     out = c.handle_gap(QUESTION, result, verdict)
     assert out.topics == ["The Picture of Dorian Gray"]                     # only the main topic now
     labels = {n["label"] for n in graph.all_nodes(["entity", "abstraction"])}
-    assert labels == {"The Picture of Dorian Gray", "Victorian literature"}
+    # no subject was named (the LLM gave none): the field hangs under the catch-all subject,
+    # so the new topic reaches Peter from the moment it exists
+    assert labels == {"The Picture of Dorian Gray", "Victorian literature", "General knowledge"}
+    from memory.connectivity import unreachable
+    assert unreachable(graph) == []
     assert not labels & {"whats", "picture", "main storyline"}
     hub = c.knowledge.find_node("Victorian literature")
     assert any(e["relation"] == "abstracts" and e["dst"] == "ent_the_picture_of_dorian_gray"

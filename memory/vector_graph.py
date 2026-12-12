@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from core.cognition_config import cognition_config
+from memory.vector_store import MemoryReadError
 
 TOPIC_KINDS = ["entity", "abstraction"]
 WEIGHTED = ("abstracts", "related_to", "bridges", "similar_to", "has_subject")
@@ -108,7 +109,10 @@ class VectorGraph:
                     self._cent[node["id"]] = (n, v)
                     return v
         if n:
-            recs = records if records is not None else self.vector.get_all_records(ns)
+            try:
+                recs = records if records is not None else self.vector.get_all_records(ns)
+            except MemoryReadError:
+                return None                # no centroid this time; nothing is rewritten from a failed read
             vecs = [r["embedding"] for r in recs if r.get("embedding")]
             if vecs:
                 arr = np.asarray(vecs, dtype=float)
@@ -215,7 +219,10 @@ class VectorGraph:
             if hit is not None and hit[0] == n:
                 recs = hit[1]
             else:
-                recs = [r for r in self.vector.get_all_records(ns) if r.get("embedding")] if n else []
+                try:
+                    recs = [r for r in self.vector.get_all_records(ns) if r.get("embedding")] if n else []
+                except MemoryReadError:
+                    return []              # skip this node's record links this time (not cached)
                 if len(self._rec_cache) > 512:
                     self._rec_cache.clear()
                 self._rec_cache[node["id"]] = (n, recs)

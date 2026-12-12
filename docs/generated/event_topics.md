@@ -37,3 +37,6 @@ Generated from core/events.py.
 - `mind.node_pruned  (node_id, collection)`
 - `mind.layout_updated  (moves [{node_id, position}] after the sleep-time refit)`
 - `mind.sleep_end  (report)`
+- `mind.answer_delta  (text (one guardrail-approved sentence of a streamed answer))`
+- `mind.insight  (id, kind, severity, title, body, node_ids, actions, deliver (inbox | toast))`
+- `mind.digest  (since, count, titles, ids (on return after a long absence))`

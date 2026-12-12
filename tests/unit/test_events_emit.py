@@ -79,6 +79,8 @@ def test_emit_local_user_uses_legacy_path(monkeypatch):
     monkeypatch.setattr("builtins.open", fake_open)
     from core.events import emit
     emit("turn_start", user_id="local", turn_id="t5")
-    # Should be data/events.jsonl, NOT data/users/local/events.jsonl
-    assert any(p.replace("\\", "/").endswith("data/events.jsonl") for p in paths_seen), \
-        f"Expected data/events.jsonl for local user, got: {paths_seen}"
+    # Should be <data root>/events.jsonl, NOT <data root>/users/local/events.jsonl
+    from core.paths import data_path
+    want = str(data_path("events.jsonl")).replace("\\", "/")
+    assert any(p.replace("\\", "/") == want for p in paths_seen), \
+        f"Expected {want} for local user, got: {paths_seen}"

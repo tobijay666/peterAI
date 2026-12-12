@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from core.paths import data_dir
 
 
 # ---------------------------------------------------------------------------
@@ -30,7 +31,7 @@ class UserContext:
     display_name: str = "User"
     """Human-readable name shown in Peter's responses."""
 
-    data_root: Path = field(default_factory=lambda: Path("data"))
+    data_root: Path = field(default_factory=lambda: data_dir())
     """Root directory under which this user's data lives."""
 
     max_messages_per_day: int = field(

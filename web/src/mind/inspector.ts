@@ -3,10 +3,10 @@
  * sources and confidence, an embedding preview, edges and curiosity items.
  */
 import { apiFetch } from '../api/client';
+import { h } from '../ui/dom';
 import type { NodeDetail } from './types';
 
-const esc = (s: unknown): string => String(s ?? '').replace(/[&<>"']/g, c => (
-  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
+const hostOf = (u: string): string => { try { return new URL(u).hostname; } catch { return u; } };
 
 function ago(ts: number | null): string {
   if (!ts) return '—';
@@ -23,13 +23,13 @@ export interface InspectorActions {
   removed: (nodeId: string) => void;
 }
 
+/** Built with h() only: node labels, records and sources are model/web text. */
 export class Inspector {
   readonly el: HTMLDivElement;
   private current: string | null = null;
 
   constructor(parent: HTMLElement, private actions: InspectorActions) {
-    this.el = document.createElement('div');
-    this.el.className = 'mind-inspector-panel';
+    this.el = h('div', { class: 'mind-inspector-panel', role: 'region', 'aria-label': 'Node details' });
     this.el.style.display = 'none';
     parent.appendChild(this.el);
   }
@@ -38,17 +38,19 @@ export class Inspector {
 
   hide(): void { this.el.style.display = 'none'; this.current = null; }
 
+  private note(text: string): void { this.el.replaceChildren(h('div', { class: 'mi-loading', role: 'status' }, text)); }
+
   async show(nodeId: string): Promise<void> {
     this.current = nodeId;
     this.el.style.display = 'block';
-    this.el.innerHTML = `<div class="mi-loading">Loading ${esc(nodeId)}…</div>`;
+    this.note('Loading…');
     let d: NodeDetail;
     try {
       const res = await apiFetch(`/api/mind/node/${encodeURIComponent(nodeId)}`);
-      if (!res.ok) { this.el.innerHTML = `<div class="mi-loading">Node not found.</div>`; return; }
+      if (!res.ok) { this.note('This topic no longer exists.'); return; }
       d = await res.json();
     } catch {
-      this.el.innerHTML = `<div class="mi-loading">Could not load node.</div>`;
+      this.note('Could not load this topic. Check the connection and try again.');
       return;
     }
     if (this.current !== nodeId) return;
@@ -60,70 +62,72 @@ export class Inspector {
   private render(d: NodeDetail): void {
     const pct = d.usage.percentile === null ? '—' : `${Math.round(d.usage.percentile * 100)}th pct`;
     const conf = Math.round(d.confidence * 100);
-    const recs = d.records.map(r => `
-      <li class="mi-rec">
-        <div class="mi-rec-text">${esc(r.text)}</div>
-        <div class="mi-rec-meta">
-          <span>conf ${Math.round(r.confidence * 100)}%</span><span>${esc(r.trust)}</span>
-          ${r.origin_node ? `<span>from ${esc(r.origin_node)}</span>` : ''}
-          ${r.sources.map(s => `<a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">${esc(s.title || new URL(s.url).hostname)}</a>`).join('')}
-        </div>
-      </li>`).join('');
-    const emb = d.records[0]
-      ? `<div class="mi-emb"><code>[${d.records[0].embedding_preview.map(x => x.toFixed(3)).join(', ')}, …]</code>
-         <span>${d.records[0].embedding_dims} dims · ‖v‖ ${d.records[0].embedding_norm}</span></div>`
-      : '<div class="dim">No vectors.</div>';
-    const edges = d.edges.slice(0, 30).map(e => `
-      <li><span class="mi-rel">${esc(e.relation)}</span> ${e.direction === 'out' ? '→' : '←'}
-        <a href="#" data-node="${esc(e.node_id)}">${esc(e.label)}</a></li>`).join('');
-    const cur = d.curiosity.map(c => `<li>${esc(c.question)} <span class="dim">(${c.priority.toFixed(2)})</span></li>`).join('');
-
-    this.el.innerHTML = `
-      <div class="mi-head">
-        <div>
-          <div class="mi-kind">${esc(d.kind)} · <span class="mi-tier mi-tier-${esc(d.tier)}">${esc(d.tier)}</span>${d.pinned ? ' · pinned' : ''}</div>
-          <div class="mi-title">${esc(d.label)}</div>
-        </div>
-        <button class="mi-close" title="Close">✕</button>
-      </div>
-      <div class="mi-grid">
-        <div><b>${d.usage.score.toFixed(3)}</b><span>usage score</span></div>
-        <div><b>${pct}</b><span>percentile</span></div>
-        <div><b>${d.usage.access_count}</b><span>recalls</span></div>
-        <div><b>${ago(d.usage.last_accessed)}</b><span>last used</span></div>
-      </div>
-      <div class="mi-conf"><span>confidence ${conf}%</span><div class="mi-bar"><i style="width:${conf}%"></i></div></div>
-      ${d.collection ? `<div class="mi-coll">collection <code>${esc(d.collection.name)}</code> · ${d.collection.record_count} records
-        <button class="mi-btn" data-act="records">View vectors</button></div>` : ''}
-      ${d.aliases.length ? `<div class="mi-aliases">aka ${d.aliases.map(esc).join(', ')}</div>` : ''}
-      <h4>Embedding preview</h4>${emb}
-      ${recs ? `<h4>Records</h4><ul class="mi-list">${recs}</ul>` : ''}
-      ${edges ? `<h4>Connections</h4><ul class="mi-list mi-edges">${edges}</ul>` : ''}
-      ${cur ? `<h4>Curious about</h4><ul class="mi-list">${cur}</ul>` : ''}
-      ${['entity', 'abstraction'].includes(d.kind) ? `
-      <div class="mi-actions">
-        <button class="mi-btn" data-act="pin">${d.pinned ? 'Unpin' : 'Pin'}</button>
-        <button class="mi-btn mi-danger" data-act="forget">Forget</button>
-      </div>` : ''}
-    `;
-    this.el.querySelector('.mi-close')?.addEventListener('click', () => this.hide());
-    this.el.querySelectorAll<HTMLAnchorElement>('a[data-node]').forEach(a => a.addEventListener('click', ev => {
-      ev.preventDefault();
-      const id = a.dataset['node']!;
-      this.actions.focus(id);
-      void this.show(id);
-    }));
-    this.el.querySelector('[data-act="records"]')?.addEventListener('click', () => {
-      if (d.collection) this.actions.showRecords(d.id, d.collection.name);
-    });
-    this.el.querySelector('[data-act="pin"]')?.addEventListener('click', async () => {
-      await apiFetch(`/api/mind/node/${encodeURIComponent(d.id)}/pin`, { method: 'POST', body: JSON.stringify({ pinned: !d.pinned }) });
-      this.refresh();
-    });
-    this.el.querySelector('[data-act="forget"]')?.addEventListener('click', async () => {
-      if (!confirm(`Forget "${d.label}" and its ${d.collection?.record_count ?? 0} records? A snapshot from the last sleep can restore it.`)) return;
-      const res = await apiFetch(`/api/mind/node/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
-      if (res.ok) { this.actions.removed(d.id); this.hide(); }
-    });
+    const parts: Node[] = [];
+    const close = h('button', { class: 'mi-close', type: 'button', title: 'Close', 'aria-label': 'Close inspector',
+      onclick: () => this.hide() }, '×');
+    parts.push(h('div', { class: 'mi-head' },
+      h('div', null,
+        h('div', { class: 'mi-kind' }, d.kind === 'entity' ? 'topic' : d.kind, ' · ',
+          h('span', { class: `mi-tier mi-tier-${d.tier.replace(/[^a-z_-]/gi, '')}` }, d.tier), d.pinned ? ' · pinned' : ''),
+        h('div', { class: 'mi-title' }, d.label)),
+      close));
+    const stat = (v: string, l: string) => h('div', null, h('b', null, v), h('span', null, l));
+    parts.push(h('div', { class: 'mi-grid' }, stat(d.usage.score.toFixed(3), 'usage score'), stat(pct, 'percentile'),
+      stat(String(d.usage.access_count), 'recalls'), stat(ago(d.usage.last_accessed), 'last used')));
+    const bar = h('i');
+    bar.style.width = `${Math.max(0, Math.min(100, conf))}%`;
+    parts.push(h('div', { class: 'mi-conf' }, h('span', null, `confidence ${conf}%`), h('div', { class: 'mi-bar' }, bar)));
+    if (d.collection) {
+      const coll = d.collection;
+      parts.push(h('div', { class: 'mi-coll' }, `${coll.record_count} record${coll.record_count === 1 ? '' : 's'} `,
+        h('button', { class: 'mi-btn', type: 'button', onclick: () => this.actions.showRecords(d.id, coll.name) }, 'View vectors')));
+    }
+    if (d.aliases.length) parts.push(h('div', { class: 'mi-aliases' }, `aka ${d.aliases.join(', ')}`));
+    parts.push(h('h4', null, 'Embedding preview'));
+    const r0 = d.records[0];
+    parts.push(r0
+      ? h('div', { class: 'mi-emb' }, h('code', null, `[${r0.embedding_preview.map(x => x.toFixed(3)).join(', ')}, …]`),
+          h('span', null, `${r0.embedding_dims} dims · ‖v‖ ${r0.embedding_norm}`))
+      : h('div', { class: 'dim' }, 'No vectors.'));
+    if (d.records.length) {
+      parts.push(h('h4', null, 'Records'), h('ul', { class: 'mi-list' }, ...d.records.map(r => h('li', { class: 'mi-rec' },
+        h('div', { class: 'mi-rec-text' }, r.text),
+        h('div', { class: 'mi-rec-meta' }, h('span', null, `conf ${Math.round(r.confidence * 100)}%`), h('span', null, r.trust),
+          r.origin_node ? h('span', null, `from ${r.origin_node}`) : null,
+          ...r.sources.filter(src => /^https?:\/\//i.test(src.url)).map(src => h('a', { href: src.url, target: '_blank',
+            rel: 'noopener noreferrer' }, src.title || hostOf(src.url))))))));
+    }
+    if (d.edges.length) {
+      parts.push(h('h4', null, 'Connections'), h('ul', { class: 'mi-list mi-edges' }, ...d.edges.slice(0, 30).map(e => h('li', null,
+        h('span', { class: 'mi-rel' }, e.relation.replace(/_/g, ' ')), e.direction === 'out' ? ' → ' : ' ← ',
+        h('a', { href: '#', onclick: (ev: Event) => { ev.preventDefault(); this.actions.focus(e.node_id); void this.show(e.node_id); } },
+          e.label)))));
+    }
+    if (d.curiosity.length) {
+      parts.push(h('h4', null, 'Curious about'), h('ul', { class: 'mi-list' }, ...d.curiosity.map(c => h('li', null, c.question, ' ',
+        h('span', { class: 'dim' }, `(${c.priority.toFixed(2)})`)))));
+    }
+    if (['entity', 'abstraction'].includes(d.kind)) {
+      const pin = h('button', { class: 'mi-btn', type: 'button', onclick: async () => {
+        await apiFetch(`/api/mind/node/${encodeURIComponent(d.id)}/pin`, { method: 'POST', body: JSON.stringify({ pinned: !d.pinned }) });
+        this.refresh();
+      } }, d.pinned ? 'Unpin' : 'Pin');
+      const actions = h('div', { class: 'mi-actions' });
+      // Forget is destructive: a second, explicit in-panel step (no native dialog)
+      const forget = h('button', { class: 'mi-btn mi-danger', type: 'button', onclick: () => {
+        const yes = h('button', { class: 'mi-btn mi-danger', type: 'button', onclick: async () => {
+          const res = await apiFetch(`/api/mind/node/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
+          if (res.ok) { this.actions.removed(d.id); this.hide(); } else msg.textContent = 'Could not forget this topic.';
+        } }, 'Forget it');
+        const no = h('button', { class: 'mi-btn', type: 'button', onclick: () => actions.replaceChildren(pin, forget) }, 'Cancel');
+        const msg = h('span', { class: 'mi-confirm', role: 'alert' },
+          `Forget "${d.label}" and its ${d.collection?.record_count ?? 0} records? The last sleep snapshot can restore it.`);
+        actions.replaceChildren(msg, yes, no);
+        yes.focus();
+      } }, 'Forget');
+      actions.append(pin, forget);
+      parts.push(actions);
+    }
+    this.el.replaceChildren(...parts);
   }
 }

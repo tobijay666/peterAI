@@ -86,6 +86,8 @@ export class GraphLayer {
   private dummy = new THREE.Object3D();
   private tmpColor = new THREE.Color();
   private dimmed = 1.0;
+  /** Node kinds hidden by the filter panel (not drawn, not pickable, their edges hidden). */
+  private hiddenKinds = new Set<string>();
   onRemoved: ((id: string, at: THREE.Vector3, color: THREE.Color) => void) | null = null;
 
   constructor() {
@@ -115,7 +117,7 @@ export class GraphLayer {
   /** Where an edge ends: a drawn node, or Peter's core at the origin. */
   private endpoint(id: string): THREE.Vector3 | null {
     const v = this.nodes.get(id);
-    if (v) return v.pos;
+    if (v) return this.hiddenKinds.has(v.data.kind) ? null : v.pos;
     return id === SELF_ID ? ORIGIN : null;
   }
 
@@ -245,6 +247,20 @@ export class GraphLayer {
   getPos(id: string): THREE.Vector3 | null { return this.nodes.get(id)?.pos ?? null; }
   getNode(id: string): GraphNode | null { return this.nodes.get(id)?.data ?? null; }
   getColor(id: string): THREE.Color | null { return this.nodes.get(id)?.color ?? null; }
+  setKindVisible(kind: string, visible: boolean): void {
+    if (visible) this.hiddenKinds.delete(kind); else this.hiddenKinds.add(kind);
+  }
+  isKindVisible(kind: string): boolean { return !this.hiddenKinds.has(kind); }
+  isVisible(id: string): boolean {
+    const v = this.nodes.get(id);
+    return Boolean(v && !this.hiddenKinds.has(v.data.kind));
+  }
+  /** Remove every node and edge at once (time-lapse starts from an empty mind). */
+  clearAll(): void {
+    this.nodes.clear();
+    this.edges.clear();
+    this.dirty = true;
+  }
   allNodes(): GraphNode[] { return [...this.nodes.values()].filter(v => v.dyingAt === null).map(v => v.data); }
   size(): number { return this.nodes.size; }
 
@@ -264,7 +280,7 @@ export class GraphLayer {
       const h = hits[0];
       if (h && h.instanceId !== undefined) {
         const id = this.members.get(g)?.[h.instanceId];
-        if (id && (!best || h.distance < best.d)) best = { id, d: h.distance };
+        if (id && this.isVisible(id) && (!best || h.distance < best.d)) best = { id, d: h.distance };
       }
     }
     return best?.id ?? null;
@@ -312,7 +328,7 @@ export class GraphLayer {
       for (let i = 0; i < ids.length; i++) {
         const v = this.nodes.get(ids[i]);
         if (!v) continue;
-        const s = Math.max(0.0001, v.scale * (1 + v.flash * 0.35));
+        const s = this.hiddenKinds.has(v.data.kind) ? 0.0001 : Math.max(0.0001, v.scale * (1 + v.flash * 0.35));
         this.dummy.position.copy(v.pos);
         this.dummy.scale.setScalar(s);
         this.dummy.updateMatrix();

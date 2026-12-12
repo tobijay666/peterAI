@@ -34,7 +34,7 @@ from core.clock import Clock, SystemClock
 from core.guardrails import GuardrailManager
 from core.logger import logger
 from memory.trust import TrustLevel, min_trust
-from memory.vector_store import VectorMemory
+from memory.vector_store import MemoryReadError, VectorMemory
 from memory.graph_store import GraphMemory
 
 _ELIGIBLE_TRUST = {TrustLevel.SYSTEM, TrustLevel.USER, TrustLevel.TOOL_VERIFIED}
@@ -99,6 +99,7 @@ class ConsolidationPass:
         self.similarity_threshold = cfg.get("similarity_threshold", 0.80)
         self.min_cluster_size = cfg.get("min_cluster_size", 3)
         self.source_importance_factor = cfg.get("source_importance_factor", 0.5)
+        self.skill_min_successes = int(cfg.get("skill_min_successes", 3))
 
     # ------------------------------------------------------------------ public
 
@@ -151,7 +152,12 @@ class ConsolidationPass:
         min_age_sec = self.min_age_hours * 3600.0
         result = []
         for ns in [self.namespace, "librarian"]:
-            for r in self.vector.get_all_records(ns):
+            try:
+                ns_records = self.vector.get_all_records(ns)
+            except MemoryReadError as e:
+                logger.warning(f"ConsolidationPass: skipped '{ns}': {e}")
+                continue
+            for r in ns_records:
                 meta = r.get("metadata", {})
                 # Must not be pinned (FR-14.3)
                 if meta.get("pinned", False):
@@ -217,6 +223,41 @@ class ConsolidationPass:
             clusters.append(cluster)
 
         return clusters
+
+    def _maybe_extract_skill(self, cluster: List[Dict[str, Any]], plan: ClusterPlan) -> bool:
+        """Create a candidate skill when the cluster's chat turns come from at least
+        ``skill_min_successes`` different tasks that all succeeded. Returns True if created."""
+        import re as _re
+        from memory.outcomes import OutcomeLedger
+        from memory.skills import SkillStore
+        from memory.topics import _extract_topic
+
+        task_ids = list(dict.fromkeys(str(r.get("metadata", {}).get("task_id") or "") for r in cluster))
+        task_ids = [t for t in task_ids if t]
+        if len(task_ids) < self.skill_min_successes:
+            return False
+        ledger = OutcomeLedger(db_path=str(self.graph.db_path), clock=self._clock)
+        ok = [t for t in task_ids
+              if any(o.get("level") == "task" and o.get("status") == "success" for o in ledger.get_task_outcomes(t))]
+        if len(ok) < self.skill_min_successes:
+            return False
+        questions = []
+        for r in cluster:
+            m = _re.match(r"User asked:\s*(.*?)\n", r.get("document") or "", _re.S)
+            questions.append(m.group(1) if m else (r.get("document") or ""))
+        topic = _extract_topic(" ".join(questions))
+        if not topic:
+            return False
+        skills = SkillStore(self.graph)
+        trigger = f"help with {topic}"
+        if skills.find_by_trigger(trigger) is not None:
+            return False
+        sid = skills.create_candidate(trigger=trigger, plan_template=[{"step": "recall", "query": topic},
+                                                                       {"step": "answer", "topic": topic}],
+                                      source_task_ids=ok, created_by="consolidation")
+        skills.sync_trigger_records(self.vector)
+        plan.planned_skill = {"skill_id": sid, "trigger": trigger, "tasks": ok}
+        return True
 
     def _process_cluster(
         self,
@@ -291,6 +332,14 @@ class ConsolidationPass:
         report.semantic_records_written += 1
         plan.action = "done"
 
+        # Skill extraction: the same kind of request answered successfully in several
+        # separate tasks becomes a candidate skill (promoted later only if it keeps working)
+        try:
+            if self._maybe_extract_skill(cluster, plan):
+                report.skill_candidates_created += 1
+        except Exception as e:
+            logger.warning(f"ConsolidationPass: skill extraction failed for cluster {plan.cluster_id}: {e}")
+
         # F4: Decay source episodes (importance *= source_importance_factor)
         for r in cluster:
             rid = r["id"]
@@ -301,16 +350,8 @@ class ConsolidationPass:
             delta = new_importance - old_importance  # negative
             ok = self.vector.adjust_importance(ns, rid, delta)
             if ok is not None:
-                # Mark as consolidated
-                try:
-                    all_recs = self.vector.get_all_records(ns)
-                    rec = next((x for x in all_recs if x["id"] == rid), None)
-                    if rec:
-                        upd_meta = dict(rec["metadata"])
-                        upd_meta["consolidated_into"] = sem_id
-                        self.vector._get_or_create_collection(ns).update(
-                            ids=[rid], metadatas=[upd_meta]
-                        )
-                except Exception as e:
-                    logger.warning(f"ConsolidationPass: failed to set consolidated_into for {rid}: {e}")
+                # Mark as consolidated. The lowered importance lets the decay eviction remove
+                # the source once it has gone unused (FR-14.4: decayed here, not deleted).
+                if not self.vector.update_metadata(ns, rid, consolidated_into=sem_id):
+                    logger.warning(f"ConsolidationPass: failed to set consolidated_into for {rid}")
                 report.sources_decayed += 1

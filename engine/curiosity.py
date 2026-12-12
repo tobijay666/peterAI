@@ -95,6 +95,13 @@ class CuriosityEngine:
 
     def add(self, question: str, topic_node_id: Optional[str] = None, base_priority: float = 0.0,
             origin_turn_id: str = "", gap: bool = False, topic: Optional[str] = None) -> Dict[str, Any]:
+        from memory.topic_guard import harmful_reason
+        if getattr(self.knowledge, "retired", False):      # the memory was reset meanwhile
+            return {}
+        why = harmful_reason(question) or harmful_reason(topic or "")
+        if why:                                  # never queue abuse or instructions for research
+            logger.warning(f"CuriosityEngine: refused question {question[:60]!r}: {why}")
+            return {}
         now = self._clock.now()
         item_id = uuid.uuid4().hex[:16]
         with self.graph._get_connection() as conn:
@@ -105,12 +112,20 @@ class CuriosityEngine:
                  1 if gap else 0, now, now),
             )
             conn.commit()
-        node_id = f"cur_{item_id}"
-        self.graph.upsert_node(node_id, kind="curiosity", label=question[:200],
-                               data={"curiosity_id": item_id}, importance=0.2)
+        if not (topic_node_id and self.graph.get_node(topic_node_id)):
+            # Every question hangs under the topic it is about: by name, else by meaning
+            topic_node_id = self._topic_for(question, topic)
+            if topic_node_id:
+                self._set(item_id, topic_node_id=topic_node_id)
+        node_id: Optional[str] = None
         edge_id = None
-        if topic_node_id and self.graph.get_node(topic_node_id):
+        if topic_node_id:
+            node_id = f"cur_{item_id}"
+            self.graph.upsert_node(node_id, kind="curiosity", label=question[:200],
+                                   data={"curiosity_id": item_id}, importance=0.2)
             edge_id, _ = self.graph.link_once(node_id, topic_node_id, "curious_about")
+        # else: a question about nothing Peter knows yet stays in the queue only (no floating
+        # node); it is drawn once research on it creates its topic
         item = self.get(item_id)
         # edge_id: the stored curious_about edge, so the mind view draws exactly that edge
         emit("curiosity_added", user_id=self.user_id, turn_id=origin_turn_id, id=item_id, question=question,
@@ -118,12 +133,45 @@ class CuriosityEngine:
         self._enforce_cap()
         return item
 
+    def _topic_for(self, question: str, topic: Optional[str]) -> Optional[str]:
+        """The live topic node a question belongs to: its topic by name/alias, else the
+        closest topic by meaning (memory.connectivity.best_topic)."""
+        if topic:
+            found = self._node_for(topic)
+            if found:
+                return found["id"]
+        try:
+            for hit in self.vector.search_entities(question, n_results=3):
+                node = self.graph.get_node(hit["node_id"])
+                if node is not None and node.get("status") != "pruned" and hit["score"] >= 0.3:
+                    return node["id"]
+        except Exception as e:
+            logger.debug(f"CuriosityEngine: topic lookup failed: {e}")
+        return None
+
     def _enforce_cap(self) -> None:
+        """Keep the open queue bounded: drop questions older than expire_days, then the
+        lowest-priority ones beyond max_pending (each open question is also a graph node)."""
         cap = int(self.cfg["max_pending"])
+        expire = float(self.cfg.get("expire_days", 0) or 0)
         pending = self.list("pending", limit=10_000)
+        if expire > 0:
+            cutoff = self._clock.now() - expire * 86400.0
+            fresh = []
+            for it in pending:
+                if float(it.get("created_at") or 0.0) < cutoff:
+                    self._set(it["id"], status="dropped")
+                    self._drop_node(it["id"])
+                else:
+                    fresh.append(it)
+            pending = fresh
         for it in pending[cap:]:
             self._set(it["id"], status="dropped")
             self._drop_node(it["id"])
+
+    def expire_old(self) -> None:
+        """Sleep calls this once per cycle (the cap is otherwise enforced only when adding)."""
+        self._enforce_cap()
 
     # ------------------------------------------------------------------ generate
 
@@ -159,6 +207,16 @@ class CuriosityEngine:
                     f"What are common misconceptions about {label}?",
                     f"What safety or ethical issues are linked to {label}?"]
         return out[:n]
+
+    def _node_for(self, label: str) -> Optional[Dict[str, Any]]:
+        """A live topic node with exactly this name, if there is one."""
+        try:
+            node = self.knowledge.find_node(label)
+        except Exception:
+            return None
+        if node and node.get("status") != "pruned" and node.get("kind") in ("entity", "abstraction"):
+            return node
+        return None
 
     def _is_duplicate(self, emb: List[float], others: List[List[float]]) -> bool:
         thr = float(self.cfg["dedupe_similarity"])
@@ -200,8 +258,13 @@ class CuriosityEngine:
             usage_p = pct.get(topic["id"], 0.5) if topic else 0.5
             novelty = 1.0 - max(0.0, hits[0]["score"]) if hits else 1.0
             base = float(w["usage"]) * usage_p + float(w["novelty"]) * novelty + float(w["gap"]) * (1.0 if is_gap else 0.0)
-            added.append(self.add(q, topic["id"] if topic and gap_hit is None else None, base, turn_id,
-                                  gap=is_gap, topic=topic_text))
+            topic_id = topic["id"] if topic and gap_hit is None else None
+            if topic_id is None and topic_text:
+                # The gap topic may exist by now (research, or its second chance, made it):
+                # hang the question under it instead of leaving it floating
+                found = self._node_for(topic_text)
+                topic_id = found["id"] if found else None
+            added.append(self.add(q, topic_id, base, turn_id, gap=is_gap, topic=topic_text))
             accepted_embs.append(emb)
         return added
 

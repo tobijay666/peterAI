@@ -48,6 +48,19 @@ class SkillStore:
 
     # ------------------------------------------------------------------ create
 
+    @staticmethod
+    def _trigger_key(trigger: str) -> str:
+        return " ".join((trigger or "").lower().split())
+
+    def find_by_trigger(self, trigger: str) -> Optional[str]:
+        """Id of a candidate/active skill with this trigger (case and spacing ignored), else None."""
+        key = self._trigger_key(trigger)
+        for node in self.graph.get_nodes_by_kind("skill"):
+            data = node.get("data") or {}
+            if data.get("status", "candidate") in ("candidate", "active") and self._trigger_key(data.get("trigger", "")) == key:
+                return node["id"]
+        return None
+
     def create_candidate(
         self,
         trigger: str,
@@ -55,7 +68,21 @@ class SkillStore:
         source_task_ids: List[str],
         created_by: str = "consolidation",
     ) -> str:
-        """Create a new candidate skill node. Returns skill_id."""
+        """Create a new candidate skill node. Returns skill_id.
+
+        A live (candidate or active) skill with the same trigger is reused instead: the new
+        source tasks are linked to it and its id is returned, so a repeated topic never
+        produces a second copy of the same skill."""
+        existing_id = self.find_by_trigger(trigger)
+        if existing_id is not None:
+            for task_id in source_task_ids:
+                try:
+                    if not self.graph.get_node(task_id):
+                        self.graph.upsert_node(node_id=task_id, kind="task", label=task_id[:80], data={"stub": True})
+                    self.graph.link(task_id, existing_id, "derived_from")
+                except Exception as e:
+                    logger.warning(f"SkillStore: Could not link task {task_id} to skill {existing_id}: {e}")
+            return existing_id
         skill_id = str(uuid.uuid4())
         data = {
             "trigger": trigger,
@@ -207,6 +234,43 @@ class SkillStore:
         entry = dict(node.get("data", {}))
         entry["skill_id"] = skill_id
         return entry
+
+    TRIGGER_NAMESPACE = "peter"
+
+    def sync_trigger_records(self, vector: Any) -> Dict[str, int]:
+        """Keep one ``skill_trigger`` record per live skill in Peter's namespace.
+
+        Recall finds skills through these records and puts the best one in the prompt as a
+        [SKILL HINT]; the chat turn then records that skill_id in its outcome, which is what
+        promotion and retirement are decided on. Nothing used to write these records, so no
+        skill was ever offered, used, promoted or retired. Candidate skills get a record too
+        (that is how they are tried); deprecated ones lose theirs."""
+        out = {"added": 0, "removed": 0}
+        ns = self.TRIGGER_NAMESPACE
+        try:
+            existing = {str((r.get("metadata") or {}).get("skill_id")): r
+                        for r in vector.get_where(ns, {"kind": "skill_trigger"})}
+        except Exception as e:
+            logger.warning(f"SkillStore: cannot read skill triggers: {e}")
+            return out
+        live = {}
+        for skill in self.list_skills():
+            if skill.get("status", "candidate") in ("candidate", "active") and skill.get("trigger"):
+                live[skill["skill_id"]] = skill
+        for sid, skill in live.items():
+            rec = existing.get(sid)
+            if rec is not None and (rec.get("document") or "") == skill["trigger"]:
+                continue
+            if rec is not None:
+                vector.delete_ids(ns, [rec["id"]])
+            vector.store(ns, skill["trigger"], importance=0.8, kind="skill_trigger", tags="skill",
+                         extra_metadata={"skill_id": sid, "trust": "system", "skill_status": skill.get("status", "candidate")},
+                         silent=True, dedupe=False)
+            out["added"] += 1
+        gone = [r["id"] for sid, r in existing.items() if sid not in live]
+        if gone:
+            out["removed"] = vector.delete_ids(ns, gone)
+        return out
 
     def list_skills(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
         nodes = self.graph.get_nodes_by_kind("skill")

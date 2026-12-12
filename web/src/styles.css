@@ -6,32 +6,32 @@
 /* ── Tokens ─────────────────────────────────────────────────── */
 :root {
   /* backgrounds */
-  --bg-base:        #060610;
-  --bg-surface:     #0d0d1f;
-  --bg-elevated:    #12122a;
-  --bg-glass:       rgba(13, 13, 31, 0.75);
-  --bg-overlay:     rgba(6, 6, 16, 0.85);
+  --bg-base:        #0B0D12;
+  --bg-surface:     #11141B;
+  --bg-elevated:    #161A23;
+  --bg-glass:       rgba(15, 18, 24, 0.92);
+  --bg-overlay:     rgba(11, 13, 18, 0.88);
 
   /* borders */
-  --border-dim:     rgba(255,255,255,0.06);
-  --border-subtle:  rgba(255,255,255,0.10);
-  --border-strong:  rgba(255,255,255,0.18);
+  --border-dim:     #1C212C;
+  --border-subtle:  #262C3A;
+  --border-strong:  #39415A;
 
   /* text */
-  --text-primary:   #e8e8f8;
-  --text-secondary: #9090b8;
-  --text-muted:     #555575;
-  --text-accent:    #7c9eff;
+  --text-primary:   #E8EAF0;
+  --text-secondary: #A3A9B8;
+  --text-muted:     #8A91A3;
+  --text-accent:    #9AABFF;
 
   /* accent palette */
-  --accent:         #7c9eff;
-  --accent-dim:     rgba(124, 158, 255, 0.15);
-  --accent-glow:    rgba(124, 158, 255, 0.35);
+  --accent:         #6E8BFF;
+  --accent-dim:     rgba(110, 139, 255, 0.14);
+  --accent-glow:    rgba(110, 139, 255, 0.30);
   --accent-2:       #a78bfa;   /* purple */
-  --accent-3:       #34d399;   /* green */
-  --danger:         #f87171;
-  --warn:           #fbbf24;
-  --success:        #34d399;
+  --accent-3:       #4CC38A;   /* green */
+  --danger:         #EF6B6B;
+  --warn:           #E5A84B;
+  --success:        #4CC38A;
 
   /* layout */
   --topbar-h:       52px;
@@ -44,6 +44,8 @@
   /* motion */
   --dur-fast:       120ms;
   --dur-base:       200ms;
+  --dur-slow:       320ms;
+  --mind:           #5CD6E0;
   --ease:           cubic-bezier(0.16, 1, 0.3, 1);
 
   font-family: 'Inter', system-ui, -apple-system, sans-serif;
@@ -382,14 +384,6 @@ input, textarea, select { font-family: inherit; }
 .btn-feedback:hover { border-color: var(--border-subtle); color: var(--text-primary); }
 .feedback-sent { font-size: 10px; color: var(--success); }
 
-/* ── Timeline strip ─────────────────────────────────────────── */
-.timeline-panel {
-  flex: 0 0 auto;
-  border-top: 1px solid var(--border-dim);
-  max-height: 150px;
-  overflow-y: auto;
-}
-
 /* ── Centre: Mind ───────────────────────────────────────────── */
 .panel-mind {
   position: relative;
@@ -727,21 +721,6 @@ input, textarea, select { font-family: inherit; }
   font-size: 11px;
   color: var(--text-muted);
 }
-
-/* ── Timeline ───────────────────────────────────────────────── */
-.timeline-empty { font-size: 11px; color: var(--text-muted); padding: 8px 12px; }
-.timeline-list  { list-style:none; padding: 0 8px; }
-.timeline-item  {
-  display: flex; align-items: flex-start; gap: 8px;
-  padding: 5px 4px; border-bottom: 1px solid var(--border-dim);
-  font-size: 11px;
-}
-.tl-dot {
-  width: 6px; height: 6px; border-radius: 50%;
-  background: var(--accent); flex-shrink: 0; margin-top: 4px;
-}
-.tl-text { color: var(--text-secondary); line-height: 1.4; }
-.tl-time { color: var(--text-muted); white-space: nowrap; margin-left: auto; }
 
 /* ── Mind view v2: knowledge web (cognitive memory, Stage 7) ─────────── */
 .mind-root { position: relative; width: 100%; height: 100%; overflow: hidden; background: var(--bg-base); user-select: none; }

@@ -31,7 +31,7 @@ class ResearcherAgent(BaseAgent):
             agent_id="researcher",
             name="Researcher",
             system_prompt=system_prompt,
-            policy=["openrouter", "nvidia", "groq", "huggingface"],
+            policy=["openrouter", "nvidia", "groq", "huggingface", "ollama"],
             tool_names=["web_search", "fetch_url", "scholarly_search", "memory_store"],
             max_steps=12,
             router=router,
