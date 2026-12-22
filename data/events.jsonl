@@ -203,3 +203,17 @@
 {"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796452070.5529516, "namespace": "peter", "memory_ids": ["160223c3-0771-4755-a431-9611f5375def"], "count": 1}
 {"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796452070.8044221, "namespace": "researcher", "memory_id": "ae7f2306-e790-434d-9fe6-d0afe4ccce66", "kind": "finding"}
 {"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796452070.90305, "namespace": "researcher", "memory_ids": ["ae7f2306-e790-434d-9fe6-d0afe4ccce66"], "count": 1}
+{"type": "turn_start", "v": 1, "user_id": "local", "turn_id": "t5", "ts": 1796519581.3011308}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796519618.933997, "namespace": "peter", "memory_id": "0bbcc21d-9947-4010-b08f-34e925770ab9", "kind": "finding"}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796519618.979678, "namespace": "peter", "memory_id": "e2d3b647-7521-49cf-85a6-8bacb79477ad", "kind": "finding"}
+{"type": "turn_start", "v": 1, "user_id": "local", "turn_id": "429990a5-556a-4ad9-8f5f-45c3621d2cd2", "ts": 1796519620.989649, "agent": "peter"}
+{"type": "llm_call", "v": 1, "user_id": "local", "turn_id": "429990a5-556a-4ad9-8f5f-45c3621d2cd2", "ts": 1796519620.9926977, "agent": "peter", "step": 1}
+{"type": "turn_end", "v": 1, "user_id": "local", "turn_id": "429990a5-556a-4ad9-8f5f-45c3621d2cd2", "ts": 1796519620.9944918, "agent": "peter"}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796519624.4695241, "namespace": "peter", "memory_id": "c56dfd3b-1f70-496e-8a55-0c56cef423a6", "kind": "finding"}
+{"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796519624.5408733, "namespace": "peter", "memory_ids": ["c56dfd3b-1f70-496e-8a55-0c56cef423a6"], "count": 1}
+{"type": "store", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796519624.8591137, "namespace": "researcher", "memory_id": "e8c2aba7-e4cf-4060-bcf1-490fbc3715a8", "kind": "finding"}
+{"type": "recall", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796519624.9568822, "namespace": "researcher", "memory_ids": ["e8c2aba7-e4cf-4060-bcf1-490fbc3715a8"], "count": 1}
+{"type": "delegate", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796519636.630075, "agent": "researcher", "query": "Research the history of henna in India"}
+{"type": "delegate", "v": 1, "user_id": "local", "turn_id": "", "ts": 1796519636.7097785, "agent": "researcher", "query": "Research the history of henna in Morocco"}
+{"type": "delegate", "v": 1, "user_id": "local", "turn_id": "", "ts": 1797049628.574248, "agent": "researcher", "query": "Research the history of henna in India"}
+{"type": "delegate", "v": 1, "user_id": "local", "turn_id": "", "ts": 1797049628.6553686, "agent": "researcher", "query": "Research the history of henna in Morocco"}
